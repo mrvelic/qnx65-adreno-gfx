@@ -25,6 +25,30 @@ if(QFD_BUILD_HOST_TESTS)
     -std=c11 -O2 -g -UNDEBUG -Wall -Wextra
   )
   add_test(NAME test_tile4x4_host COMMAND test_tile4x4_host)
+
+  add_executable(test_egl_host
+    test_egl_host.c
+    mesa-overlay/gallium/qnx_egl.c
+    mesa-overlay/gallium/qnx_egl_screen.c
+    mesa-overlay/gallium/qnx_egl_image.c
+    mesa-overlay/gallium/qnx_egl_sync.c
+    mesa-overlay/gallium/qnx_egl_context.c
+    mesa-overlay/gallium/qnx_egl_stub.c
+  )
+  target_compile_definitions(test_egl_host PRIVATE
+    QFD_HOST_TEST
+    _DEFAULT_SOURCE
+  )
+  target_include_directories(test_egl_host PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/mesa-overlay/gallium"
+    "${QFD_MESA_SRC}/include"
+  )
+  target_compile_options(test_egl_host PRIVATE
+    -std=c11 -O2 -g -UNDEBUG
+    -Wall -Wextra -Werror
+  )
+  target_link_libraries(test_egl_host PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  add_test(NAME test_egl_host COMMAND test_egl_host)
   return()
 endif()
 
