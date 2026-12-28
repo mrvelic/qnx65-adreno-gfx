@@ -93,7 +93,7 @@ install_overlay "$HERE/mesa-overlay/glapi/qnx_glapi.c" \
    "$MESA_SRC/src/mesa/glapi/shared-glapi/qnx_glapi.c"
 for file in qnx_screen_probe.c qnx_gles2_bench.c qnx_egl.c qnx_egl_internal.h \
    qnx_egl_screen.c qnx_egl_surface.c qnx_egl_swap.c qnx_egl_context.c \
-   qnx_egl_stub.c; do
+   qnx_egl_image.c qnx_egl_sync.c qnx_egl_stub.c; do
    install_overlay "$HERE/mesa-overlay/gallium/$file" \
       "$MESA_SRC/src/gallium/drivers/freedreno/$file"
 done

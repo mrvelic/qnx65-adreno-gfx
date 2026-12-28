@@ -1,6 +1,6 @@
 /* Context and current-state handling for the QNX EGL shim: context
- * create/destroy, make-current tracking, context queries, wait/release and
- * eglGetProcAddress dispatch. */
+ * create/destroy, make-current tracking, context queries, wait/release,
+ * explicit eglGetProcAddress dispatch, and OES GL entry-point wrappers. */
 #include "qnx_egl_internal.h"
 
 /* --- Internal helpers --- */
@@ -22,22 +22,55 @@ qnx_egl_CreateContext(EGLDisplay dpy_in, EGLConfig config,
    struct qnx_egl_display *dpy = (struct qnx_egl_display *)dpy_in;
    struct qnx_egl_context *share = (struct qnx_egl_context *)share_context;
    struct qnx_egl_context *ctx;
+   const struct qnx_egl_config *cfg;
    struct st_context_attribs attribs = {0};
    enum st_context_error st_err = ST_CONTEXT_SUCCESS;
    int client_ver = 2;
+   int minor_ver = 0;
 
-   if (dpy != &g_default_dpy || !dpy->initialized) {
+   if (dpy != &g_default_dpy) {
+      set_error(EGL_BAD_DISPLAY);
+      return EGL_NO_CONTEXT;
+   }
+   if (!__atomic_load_n(&dpy->initialized, __ATOMIC_ACQUIRE)) {
       set_error(EGL_NOT_INITIALIZED);
       return EGL_NO_CONTEXT;
    }
-   if (!qnx_is_valid_config(config)) {
+   cfg = qnx_lookup_config(config);
+   if (!cfg) {
       set_error(EGL_BAD_CONFIG);
+      return EGL_NO_CONTEXT;
+   }
+   if (share && share->dpy != dpy) {
+      set_error(EGL_BAD_CONTEXT);
       return EGL_NO_CONTEXT;
    }
    if (attrib_list) {
       for (const EGLint *p = attrib_list; *p != EGL_NONE; p += 2) {
-         if (p[0] == EGL_CONTEXT_CLIENT_VERSION && p[1] >= 2)
+         if (p[0] == EGL_CONTEXT_CLIENT_VERSION ||
+             p[0] == EGL_CONTEXT_MAJOR_VERSION_KHR) {
+            if (p[1] < 2 || p[1] > 3) {
+               set_error(EGL_BAD_ATTRIBUTE);
+               return EGL_NO_CONTEXT;
+            }
             client_ver = p[1];
+         } else if (p[0] == EGL_CONTEXT_MINOR_VERSION_KHR) {
+            if (p[1] < 0) {
+               set_error(EGL_BAD_ATTRIBUTE);
+               return EGL_NO_CONTEXT;
+            }
+            minor_ver = p[1];
+         } else if (p[0] == EGL_CONTEXT_FLAGS_KHR) {
+            if (p[1] & ~(EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR |
+                         EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE_BIT_KHR |
+                         EGL_CONTEXT_OPENGL_ROBUST_ACCESS_BIT_KHR)) {
+               set_error(EGL_BAD_ATTRIBUTE);
+               return EGL_NO_CONTEXT;
+            }
+         } else {
+            set_error(EGL_BAD_ATTRIBUTE);
+            return EGL_NO_CONTEXT;
+         }
       }
    }
 
@@ -47,17 +80,18 @@ qnx_egl_CreateContext(EGLDisplay dpy_in, EGLConfig config,
       return EGL_NO_CONTEXT;
    }
    ctx->dpy = dpy;
+   ctx->config = cfg;
    ctx->client_version = client_ver;
 
    attribs.profile = API_OPENGLES2;
    attribs.major = client_ver;
-   attribs.minor = 0;
+   attribs.minor = minor_ver;
    {
       const char *ne = getenv("QFD_NO_ERROR");
       if (ne && strcmp(ne, "1") == 0)
          attribs.flags |= ST_CONTEXT_FLAG_NO_ERROR;
    }
-   qnx_init_visual_for_config(&attribs.visual, qnx_config_has_ds(config));
+   qnx_init_visual_for_config(&attribs.visual, cfg);
 
    ctx->st = st_api_create_context(&dpy->fscreen, &attribs, &st_err,
                                    share ? share->st : NULL);
@@ -66,9 +100,14 @@ qnx_egl_CreateContext(EGLDisplay dpy_in, EGLConfig config,
       set_error(EGL_BAD_ALLOC);
       return EGL_NO_CONTEXT;
    }
+
    {
       const char *gt = getenv("QFD_GLTHREAD");
-      if (!gt || strcmp(gt, "0") != 0) {
+      bool force_glthread = (gt && strcmp(gt, "force") == 0);
+      bool disable_glthread = (gt && strcmp(gt, "0") == 0);
+      bool enable_glthread = !disable_glthread && (share == NULL || force_glthread);
+
+      if (enable_glthread && ctx->st->ctx) {
          if (ctx->st->ctx->screen) {
             struct pipe_caps *caps = (struct pipe_caps *)&ctx->st->ctx->screen->caps;
             caps->map_unsynchronized_thread_safe = true;
@@ -88,7 +127,11 @@ qnx_egl_DestroyContext(EGLDisplay dpy_in, EGLContext ctx_in)
 {
    struct qnx_egl_context *ctx = (struct qnx_egl_context *)ctx_in;
 
-   if (dpy_in != (EGLDisplay)&g_default_dpy || !ctx) {
+   if (dpy_in != (EGLDisplay)&g_default_dpy) {
+      set_error(EGL_BAD_DISPLAY);
+      return EGL_FALSE;
+   }
+   if (!ctx) {
       set_error(EGL_BAD_CONTEXT);
       return EGL_FALSE;
    }
@@ -114,7 +157,11 @@ qnx_egl_MakeCurrent(EGLDisplay dpy_in, EGLSurface draw_in,
    struct qnx_egl_surface *draw = (struct qnx_egl_surface *)draw_in;
    struct qnx_egl_surface *read = (struct qnx_egl_surface *)read_in;
 
-   if (dpy_in != (EGLDisplay)&g_default_dpy || !g_default_dpy.initialized) {
+   if (dpy_in != (EGLDisplay)&g_default_dpy) {
+      set_error(EGL_BAD_DISPLAY);
+      return EGL_FALSE;
+   }
+   if (!__atomic_load_n(&g_default_dpy.initialized, __ATOMIC_ACQUIRE)) {
       set_error(EGL_NOT_INITIALIZED);
       return EGL_FALSE;
    }
@@ -185,17 +232,29 @@ qnx_egl_QueryContext(EGLDisplay dpy_in, EGLContext ctx_in,
 {
    struct qnx_egl_context *ctx = (struct qnx_egl_context *)ctx_in;
 
-   if (dpy_in != (EGLDisplay)&g_default_dpy || !ctx || !value) {
+   if (dpy_in != (EGLDisplay)&g_default_dpy) {
+      set_error(EGL_BAD_DISPLAY);
+      return EGL_FALSE;
+   }
+   if (!ctx) {
       set_error(EGL_BAD_CONTEXT);
+      return EGL_FALSE;
+   }
+   if (!value) {
+      set_error(EGL_BAD_PARAMETER);
       return EGL_FALSE;
    }
    set_error(EGL_SUCCESS);
    switch (attribute) {
-   case EGL_CONFIG_ID:              *value = 1; break;
+   case EGL_CONFIG_ID:
+      *value = ctx->config ? ctx->config->config_id : 1;
+      break;
    case EGL_CONTEXT_CLIENT_TYPE:    *value = EGL_OPENGL_ES_API; break;
    case EGL_CONTEXT_CLIENT_VERSION: *value = ctx->client_version; break;
    case EGL_RENDER_BUFFER:          *value = EGL_BACK_BUFFER; break;
-   default:                         *value = 0; break;
+   default:
+      set_error(EGL_BAD_ATTRIBUTE);
+      return EGL_FALSE;
    }
    return EGL_TRUE;
 }
@@ -205,13 +264,19 @@ qnx_egl_WaitClient(void)
 {
    if (g_cur_ctx && g_cur_ctx->st && g_cur_ctx->dpy &&
        g_cur_ctx->dpy->fscreen.screen) {
-      struct pipe_screen *pscreen = g_cur_ctx->dpy->fscreen.screen;
-      struct pipe_fence_handle *fence = NULL;
       qnx_finish_cur_glthread();
-      st_context_flush(g_cur_ctx->st, ST_FLUSH_WAIT, &fence, NULL, NULL);
-      if (fence) {
-         pscreen->fence_finish(pscreen, g_cur_ctx->st->pipe, fence, 5000000000ULL);
-         pscreen->fence_reference(pscreen, &fence, NULL);
+      if (g_cur_draw && g_cur_draw->is_pixmap && g_cur_draw->base.flush_front) {
+         g_cur_draw->base.flush_front(g_cur_ctx->st, &g_cur_draw->base,
+                                      ST_ATTACHMENT_BACK_LEFT);
+      } else {
+         struct pipe_screen *pscreen = g_cur_ctx->dpy->fscreen.screen;
+         struct pipe_fence_handle *fence = NULL;
+         st_context_flush(g_cur_ctx->st, ST_FLUSH_WAIT, &fence, NULL, NULL);
+         if (fence) {
+            pscreen->fence_finish(pscreen, g_cur_ctx->st->pipe, fence,
+                                  5000000000ULL);
+            pscreen->fence_reference(pscreen, &fence, NULL);
+         }
       }
    }
    set_error(EGL_SUCCESS);
@@ -246,14 +311,117 @@ qnx_egl_ReleaseThread(void)
    return EGL_TRUE;
 }
 
+struct qnx_egl_proc_entry {
+   const char *name;
+   __eglMustCastToProperFunctionPointerType fn;
+};
+
+#define QNX_PROC_ENTRY(sym) \
+   { "egl" #sym, (__eglMustCastToProperFunctionPointerType)qnx_egl_##sym }
+
 QNX_EGL_EXPORT __eglMustCastToProperFunctionPointerType
 qnx_egl_GetProcAddress(const char *procname)
 {
+   static const struct qnx_egl_proc_entry egl_procs[] = {
+      QNX_PROC_ENTRY(GetError),
+      QNX_PROC_ENTRY(GetDisplay),
+      QNX_PROC_ENTRY(Initialize),
+      QNX_PROC_ENTRY(Terminate),
+      QNX_PROC_ENTRY(QueryString),
+      QNX_PROC_ENTRY(GetConfigs),
+      QNX_PROC_ENTRY(ChooseConfig),
+      QNX_PROC_ENTRY(GetConfigAttrib),
+      QNX_PROC_ENTRY(CreateWindowSurface),
+      QNX_PROC_ENTRY(CreatePbufferSurface),
+      QNX_PROC_ENTRY(CreatePixmapSurface),
+      QNX_PROC_ENTRY(DestroySurface),
+      QNX_PROC_ENTRY(QuerySurface),
+      QNX_PROC_ENTRY(SurfaceAttrib),
+      QNX_PROC_ENTRY(BindAPI),
+      QNX_PROC_ENTRY(QueryAPI),
+      QNX_PROC_ENTRY(CreateContext),
+      QNX_PROC_ENTRY(DestroyContext),
+      QNX_PROC_ENTRY(MakeCurrent),
+      QNX_PROC_ENTRY(GetCurrentContext),
+      QNX_PROC_ENTRY(GetCurrentSurface),
+      QNX_PROC_ENTRY(GetCurrentDisplay),
+      QNX_PROC_ENTRY(QueryContext),
+      QNX_PROC_ENTRY(SwapInterval),
+      QNX_PROC_ENTRY(SwapBuffers),
+      QNX_PROC_ENTRY(CopyBuffers),
+      QNX_PROC_ENTRY(WaitClient),
+      QNX_PROC_ENTRY(WaitGL),
+      QNX_PROC_ENTRY(WaitNative),
+      QNX_PROC_ENTRY(ReleaseThread),
+      QNX_PROC_ENTRY(GetProcAddress),
+      QNX_PROC_ENTRY(CreateImageKHR),
+      QNX_PROC_ENTRY(DestroyImageKHR),
+      QNX_PROC_ENTRY(CreateSyncKHR),
+      QNX_PROC_ENTRY(DestroySyncKHR),
+      QNX_PROC_ENTRY(ClientWaitSyncKHR),
+      QNX_PROC_ENTRY(GetSyncAttribKHR),
+   };
+
    if (!procname)
       return NULL;
-   if (strncmp(procname, "gl", 2) == 0)
+
+   if (strncmp(procname, "egl", 3) == 0) {
+      for (unsigned i = 0; i < sizeof(egl_procs) / sizeof(egl_procs[0]); i++) {
+         if (strcmp(procname, egl_procs[i].name) == 0)
+            return egl_procs[i].fn;
+      }
+      return NULL;
+   }
+
+   if (strncmp(procname, "gl", 2) == 0) {
       return (__eglMustCastToProperFunctionPointerType)
          _mesa_glapi_get_proc_address(procname);
-   return (__eglMustCastToProperFunctionPointerType)
-      dlsym(RTLD_DEFAULT, procname);
+   }
+
+   return NULL;
 }
+
+#ifndef QFD_HOST_TEST
+extern void glProgramBinary(GLuint program, GLenum binaryFormat,
+                            const void *binary, GLsizei length);
+extern void glGetProgramBinary(GLuint program, GLsizei bufSize,
+                               GLsizei *length, GLenum *binaryFormat,
+                               void *binary);
+QNX_EGL_EXPORT void glProgramBinaryOES(GLuint program, GLenum binaryFormat,
+                                       const void *binary, GLint length);
+QNX_EGL_EXPORT void glGetProgramBinaryOES(GLuint program, GLsizei bufSize,
+                                          GLsizei *length,
+                                          GLenum *binaryFormat, void *binary);
+QNX_EGL_EXPORT void glEGLImageTargetTexture2DOES(GLenum target,
+                                                 GLeglImageOES image);
+
+QNX_EGL_EXPORT void
+glProgramBinaryOES(GLuint program, GLenum binaryFormat,
+                   const void *binary, GLint length)
+{
+   glProgramBinary(program, binaryFormat, binary, (GLsizei)length);
+}
+
+QNX_EGL_EXPORT void
+glGetProgramBinaryOES(GLuint program, GLsizei bufSize, GLsizei *length,
+                      GLenum *binaryFormat, void *binary)
+{
+   glGetProgramBinary(program, bufSize, length, binaryFormat, binary);
+}
+
+QNX_EGL_EXPORT void
+glEGLImageTargetTexture2DOES(GLenum target, GLeglImageOES image)
+{
+   typedef void (*fn_t)(GLenum, GLeglImageOES);
+   static fn_t fn = NULL;
+   fn_t p = __atomic_load_n(&fn, __ATOMIC_ACQUIRE);
+
+   if (!p) {
+      p = (fn_t)_mesa_glapi_get_proc_address("glEGLImageTargetTexture2DOES");
+      if (p)
+         __atomic_store_n(&fn, p, __ATOMIC_RELEASE);
+   }
+   if (p)
+      p(target, image);
+}
+#endif

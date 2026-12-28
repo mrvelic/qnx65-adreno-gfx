@@ -212,7 +212,8 @@ qnx_swap_updater_start(struct qnx_egl_surface *surf)
 QNX_EGL_EXPORT EGLBoolean
 qnx_egl_SwapInterval(EGLDisplay dpy_in, EGLint interval)
 {
-   if (dpy_in != (EGLDisplay)&g_default_dpy || !g_default_dpy.initialized) {
+   if (dpy_in != (EGLDisplay)&g_default_dpy ||
+       !__atomic_load_n(&g_default_dpy.initialized, __ATOMIC_ACQUIRE)) {
       set_error(EGL_NOT_INITIALIZED);
       return EGL_FALSE;
    }
@@ -242,13 +243,54 @@ qnx_egl_SwapInterval(EGLDisplay dpy_in, EGLint interval)
 }
 
 static void
-qnx_invalidate_swap_depth_cb(void *arg)
+qnx_swap_before_flush_cb(void *arg)
 {
    struct qnx_egl_surface *surf = (struct qnx_egl_surface *)arg;
    struct pipe_context *pipe = (g_cur_ctx && g_cur_ctx->st) ? g_cur_ctx->st->pipe : NULL;
+   static int inv_swap_depth = -1;
 
-   if (pipe && surf->depth_rsc && pipe->invalidate_resource)
+   if (!pipe || !surf)
+      return;
+
+   if (inv_swap_depth < 0) {
+      const char *env = getenv("QFD_INVALIDATE_SWAP_DEPTH");
+      inv_swap_depth = (!env || strcmp(env, "0") != 0) ? 1 : 0;
+   }
+
+   /* 1. Invalidate depth/stencil BEFORE pipe->blit() so the impending
+    * fd_set_framebuffer_state() flushes the 3D render batch without resolving
+    * MSAA/1x depth/stencil back to DRAM (EGL_BUFFER_DESTROYED). */
+   if (inv_swap_depth && surf->depth_rsc &&
+       surf->swap_behavior != EGL_BUFFER_PRESERVED &&
+       pipe->invalidate_resource) {
       pipe->invalidate_resource(pipe, surf->depth_rsc);
+   }
+
+   /* 2. Resolve MSAA color attachment into the Screen scanout buffer. */
+   if (surf->samples > 1 && surf->msaa_color_rsc && pipe->blit) {
+      unsigned idx = surf->cur_idx < surf->buf_count ? surf->cur_idx : 0;
+      if (surf->color_rscs[idx]) {
+         struct pipe_blit_info blit = {0};
+         blit.dst.resource = surf->color_rscs[idx];
+         blit.dst.format = surf->color_rscs[idx]->format;
+         blit.dst.box.width = (int)surf->width;
+         blit.dst.box.height = (int)surf->height;
+         blit.dst.box.depth = 1;
+         blit.src.resource = surf->msaa_color_rsc;
+         blit.src.format = surf->msaa_color_rsc->format;
+         blit.src.box.width = (int)surf->width;
+         blit.src.box.height = (int)surf->height;
+         blit.src.box.depth = 1;
+         blit.mask = PIPE_MASK_RGBA;
+         blit.filter = PIPE_TEX_FILTER_NEAREST;
+         pipe->blit(pipe, &blit);
+      }
+      /* 3. Invalidate MSAA color attachment AFTER resolve unless preserved. */
+      if (surf->swap_behavior != EGL_BUFFER_PRESERVED &&
+          pipe->invalidate_resource) {
+         pipe->invalidate_resource(pipe, surf->msaa_color_rsc);
+      }
+   }
 }
 
 QNX_EGL_EXPORT EGLBoolean
@@ -260,13 +302,26 @@ qnx_egl_SwapBuffers(EGLDisplay dpy_in, EGLSurface surface)
    struct pipe_fence_handle *fence = NULL;
    unsigned idx;
 
-   if (dpy != &g_default_dpy || !dpy->initialized) {
+   if (dpy != &g_default_dpy) {
+      set_error(EGL_BAD_DISPLAY);
+      return EGL_FALSE;
+   }
+   if (!__atomic_load_n(&dpy->initialized, __ATOMIC_ACQUIRE)) {
       set_error(EGL_NOT_INITIALIZED);
       return EGL_FALSE;
    }
    if (!surf) {
       set_error(EGL_BAD_SURFACE);
       return EGL_FALSE;
+   }
+   if (surf->is_pixmap) {
+      if (g_cur_ctx && g_cur_ctx->st) {
+         qnx_finish_cur_glthread();
+         qnx_surface_flush_front(g_cur_ctx->st, &surf->base,
+                                 ST_ATTACHMENT_BACK_LEFT);
+      }
+      set_error(EGL_SUCCESS);
+      return EGL_TRUE;
    }
    if (surf->is_pbuffer || !g_cur_ctx || !g_cur_ctx->st) {
       set_error(EGL_SUCCESS);
@@ -279,26 +334,13 @@ qnx_egl_SwapBuffers(EGLDisplay dpy_in, EGLSurface surface)
    if (g_cur_ctx->st->ctx && g_cur_ctx->st->ctx->GLThread.enabled)
       _mesa_glthread_finish(g_cur_ctx->st->ctx);
 
-   /* Invalidate default-FB depth/stencil after FLUSH_VERTICES and before
-    * pipe->flush() so GMEM never resolves the default Z24S8 buffer back to
-    * DRAM on swap (EGL_BUFFER_DESTROYED). */
-   static int inv_swap_depth = -1;
-   if (inv_swap_depth < 0) {
-      const char *env = getenv("QFD_INVALIDATE_SWAP_DEPTH");
-      inv_swap_depth = (!env || strcmp(env, "0") != 0) ? 1 : 0;
-   }
-
    /* Flush the active context FIRST so st_context_flush() returns the real
     * GPU fence for the batch that rendered color_rscs[idx]. Calling
     * pipe->flush_resource() first cleared ctx->batch without updating
     * ctx->last_fence, causing st_context_flush() to return the previous
     * frame's already-retired fence and post before the GPU finished! */
    st_context_flush(g_cur_ctx->st, ST_FLUSH_FRONT | ST_FLUSH_END_OF_FRAME,
-                    &fence,
-                    (inv_swap_depth && surf->depth_rsc)
-                       ? qnx_invalidate_swap_depth_cb
-                       : NULL,
-                    surf);
+                    &fence, qnx_swap_before_flush_cb, surf);
    if (surf->color_rscs[idx] && g_cur_ctx->st->pipe->flush_resource)
       g_cur_ctx->st->pipe->flush_resource(g_cur_ctx->st->pipe,
                                           surf->color_rscs[idx]);
@@ -404,7 +446,8 @@ qnx_egl_SwapBuffers(EGLDisplay dpy_in, EGLSurface surface)
                                       surf->width, surf->height, &xfer);
       if (src) {
          uint8_t *dst = (uint8_t *)surf->screen_vaddrs[idx];
-         unsigned row_bytes = surf->width * 4u;
+         unsigned bpp = util_format_get_blocksize(surf->color_rscs[idx]->format);
+         unsigned row_bytes = surf->width * (bpp ? bpp : 4u);
          for (unsigned y = 0; y < surf->height; y++) {
             memcpy(dst + (size_t)y * (size_t)surf->screen_strides[idx],
                    src + (size_t)y * xfer->stride, row_bytes);
@@ -464,6 +507,8 @@ qnx_egl_SwapBuffers(EGLDisplay dpy_in, EGLSurface surface)
        * the old buffer while a stale Screen buffer got posted. */
       st_context_invalidate_state(g_cur_ctx->st, ST_INVALIDATE_FB_STATE);
    }
+
+   qnx_surface_check_resize(surf);
 
    set_error(EGL_SUCCESS);
    return EGL_TRUE;

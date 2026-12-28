@@ -1,4 +1,8 @@
+#ifndef EGL_EGLEXT_PROTOTYPES
+#define EGL_EGLEXT_PROTOTYPES 1
+#endif
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
 
 #define QNX_EGL_EXPORT __attribute__((visibility("default")))
 
@@ -20,9 +24,14 @@ extern EGLSurface qnx_egl_CreateWindowSurface(EGLDisplay dpy, EGLConfig config,
                                               const EGLint *attrib_list);
 extern EGLSurface qnx_egl_CreatePbufferSurface(EGLDisplay dpy, EGLConfig config,
                                                const EGLint *attrib_list);
+extern EGLSurface qnx_egl_CreatePixmapSurface(EGLDisplay dpy, EGLConfig config,
+                                              EGLNativePixmapType pixmap,
+                                              const EGLint *attrib_list);
 extern EGLBoolean qnx_egl_DestroySurface(EGLDisplay dpy, EGLSurface surface);
 extern EGLBoolean qnx_egl_QuerySurface(EGLDisplay dpy, EGLSurface surface,
                                        EGLint attribute, EGLint *value);
+extern EGLBoolean qnx_egl_SurfaceAttrib(EGLDisplay dpy, EGLSurface surface,
+                                        EGLint attribute, EGLint value);
 extern EGLBoolean qnx_egl_BindAPI(EGLenum api);
 extern EGLenum qnx_egl_QueryAPI(void);
 extern EGLContext qnx_egl_CreateContext(EGLDisplay dpy, EGLConfig config,
@@ -38,12 +47,25 @@ extern EGLBoolean qnx_egl_QueryContext(EGLDisplay dpy, EGLContext ctx,
                                        EGLint attribute, EGLint *value);
 extern EGLBoolean qnx_egl_SwapInterval(EGLDisplay dpy, EGLint interval);
 extern EGLBoolean qnx_egl_SwapBuffers(EGLDisplay dpy, EGLSurface surface);
+extern EGLBoolean qnx_egl_CopyBuffers(EGLDisplay dpy, EGLSurface surface,
+                                      EGLNativePixmapType target);
 extern EGLBoolean qnx_egl_WaitClient(void);
 extern EGLBoolean qnx_egl_WaitGL(void);
 extern EGLBoolean qnx_egl_WaitNative(EGLint engine);
 extern EGLBoolean qnx_egl_ReleaseThread(void);
 extern __eglMustCastToProperFunctionPointerType
 qnx_egl_GetProcAddress(const char *procname);
+extern EGLImageKHR qnx_egl_CreateImageKHR(EGLDisplay dpy, EGLContext ctx,
+                                          EGLenum target, EGLClientBuffer buffer,
+                                          const EGLint *attrib_list);
+extern EGLBoolean qnx_egl_DestroyImageKHR(EGLDisplay dpy, EGLImageKHR image);
+extern EGLSyncKHR qnx_egl_CreateSyncKHR(EGLDisplay dpy, EGLenum type,
+                                        const EGLint *attrib_list);
+extern EGLBoolean qnx_egl_DestroySyncKHR(EGLDisplay dpy, EGLSyncKHR sync);
+extern EGLint qnx_egl_ClientWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync,
+                                        EGLint flags, EGLTimeKHR timeout);
+extern EGLBoolean qnx_egl_GetSyncAttribKHR(EGLDisplay dpy, EGLSyncKHR sync,
+                                           EGLint attribute, EGLint *value);
 
 QNX_EGL_EXPORT EGLint eglGetError(void)
 {
@@ -102,6 +124,13 @@ QNX_EGL_EXPORT EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig conf
    return qnx_egl_CreatePbufferSurface(dpy, config, attrib_list);
 }
 
+QNX_EGL_EXPORT EGLSurface eglCreatePixmapSurface(EGLDisplay dpy, EGLConfig config,
+                                                 EGLNativePixmapType pixmap,
+                                                 const EGLint *attrib_list)
+{
+   return qnx_egl_CreatePixmapSurface(dpy, config, pixmap, attrib_list);
+}
+
 QNX_EGL_EXPORT EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface surface)
 {
    return qnx_egl_DestroySurface(dpy, surface);
@@ -111,6 +140,12 @@ QNX_EGL_EXPORT EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface surface,
                                           EGLint attribute, EGLint *value)
 {
    return qnx_egl_QuerySurface(dpy, surface, attribute, value);
+}
+
+QNX_EGL_EXPORT EGLBoolean eglSurfaceAttrib(EGLDisplay dpy, EGLSurface surface,
+                                           EGLint attribute, EGLint value)
+{
+   return qnx_egl_SurfaceAttrib(dpy, surface, attribute, value);
 }
 
 QNX_EGL_EXPORT EGLBoolean eglBindAPI(EGLenum api)
@@ -172,6 +207,12 @@ QNX_EGL_EXPORT EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface)
    return qnx_egl_SwapBuffers(dpy, surface);
 }
 
+QNX_EGL_EXPORT EGLBoolean eglCopyBuffers(EGLDisplay dpy, EGLSurface surface,
+                                         EGLNativePixmapType target)
+{
+   return qnx_egl_CopyBuffers(dpy, surface, target);
+}
+
 QNX_EGL_EXPORT EGLBoolean eglWaitClient(void)
 {
    return qnx_egl_WaitClient();
@@ -196,4 +237,39 @@ QNX_EGL_EXPORT __eglMustCastToProperFunctionPointerType
 eglGetProcAddress(const char *procname)
 {
    return qnx_egl_GetProcAddress(procname);
+}
+
+QNX_EGL_EXPORT EGLImageKHR eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx,
+                                             EGLenum target, EGLClientBuffer buffer,
+                                             const EGLint *attrib_list)
+{
+   return qnx_egl_CreateImageKHR(dpy, ctx, target, buffer, attrib_list);
+}
+
+QNX_EGL_EXPORT EGLBoolean eglDestroyImageKHR(EGLDisplay dpy, EGLImageKHR image)
+{
+   return qnx_egl_DestroyImageKHR(dpy, image);
+}
+
+QNX_EGL_EXPORT EGLSyncKHR eglCreateSyncKHR(EGLDisplay dpy, EGLenum type,
+                                           const EGLint *attrib_list)
+{
+   return qnx_egl_CreateSyncKHR(dpy, type, attrib_list);
+}
+
+QNX_EGL_EXPORT EGLBoolean eglDestroySyncKHR(EGLDisplay dpy, EGLSyncKHR sync)
+{
+   return qnx_egl_DestroySyncKHR(dpy, sync);
+}
+
+QNX_EGL_EXPORT EGLint eglClientWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync,
+                                           EGLint flags, EGLTimeKHR timeout)
+{
+   return qnx_egl_ClientWaitSyncKHR(dpy, sync, flags, timeout);
+}
+
+QNX_EGL_EXPORT EGLBoolean eglGetSyncAttribKHR(EGLDisplay dpy, EGLSyncKHR sync,
+                                              EGLint attribute, EGLint *value)
+{
+   return qnx_egl_GetSyncAttribKHR(dpy, sync, attribute, value);
 }

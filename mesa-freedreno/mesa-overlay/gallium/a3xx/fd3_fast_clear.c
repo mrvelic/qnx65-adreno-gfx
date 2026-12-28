@@ -268,7 +268,8 @@ emit_rendering_pass_restore(struct fd_batch *batch)
 
    OUT_PKT0(ring, REG_A3XX_GRAS_SC_CONTROL, 1);
    OUT_RING(ring, A3XX_GRAS_SC_CONTROL_RENDER_MODE(RB_RENDERING_PASS) |
-                     A3XX_GRAS_SC_CONTROL_MSAA_SAMPLES(MSAA_ONE) |
+                     A3XX_GRAS_SC_CONTROL_MSAA_SAMPLES(
+                        fd_msaa_samples(pfb->samples)) |
                      A3XX_GRAS_SC_CONTROL_RASTER_MODE(0));
 }
 
