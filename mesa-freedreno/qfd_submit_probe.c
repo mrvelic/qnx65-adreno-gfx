@@ -2,11 +2,25 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-/* A3xx type-3 packet: one-payload-dword CP_NOP (opcode 0x10).  This probe is
- * deliberately QEMU-only until flags and recovery are validated on hardware. */
+/* A3xx type-3 packet: one-payload-dword CP_NOP (opcode 0x10). */
 #define QFD_A3XX_CP_NOP_HEADER 0xc0001000u
+
+static uint32_t qfd_env_u32(const char *name, uint32_t fallback)
+{
+   const char *val = getenv(name);
+   char *end = NULL;
+   unsigned long parsed;
+
+   if (val == NULL || val[0] == '\0')
+      return fallback;
+   parsed = strtoul(val, &end, 0);
+   if (end == val || *end != '\0')
+      return fallback;
+   return (uint32_t)parsed;
+}
 
 int main(int argc, char **argv)
 {
@@ -15,19 +29,27 @@ int main(int argc, char **argv)
    qfd_bo_t *bo = NULL;
    qfd_ib_t ib;
    uint32_t *map;
+   uint32_t context_flags = qfd_env_u32("QFD_CONTEXT_FLAGS",
+                                        QFD_CONTEXT_FLAGS_FREEDRENO_DEFAULT);
    uint32_t timestamp = 0;
    uint32_t retired = 0;
    uint32_t queued = 0;
+   int is_hardware;
    int status;
    int failed = 0;
 
-   if (argc != 2 || strcmp(argv[1], "--qemu-only") != 0)
+   if (argc != 2 ||
+       (strcmp(argv[1], "--qemu-only") != 0 &&
+        strcmp(argv[1], "--hardware") != 0))
    {
-      fputs("qfd_submit_probe: REFUSED (requires --qemu-only)\n", stderr);
+      fputs("qfd_submit_probe: REFUSED (requires --qemu-only or --hardware)\n",
+            stderr);
       return 2;
    }
+   is_hardware = strcmp(argv[1], "--hardware") == 0;
 
-   puts("qfd_submit_probe_mode=qemu_only_cp_nop");
+   printf("qfd_submit_probe_mode=%s_cp_nop\n",
+          is_hardware ? "hardware" : "qemu_only");
    status = qfd_device_open(NULL, 0, 0, &device);
    printf("qfd_submit_device_open_status=%d\n", status);
    if (status != 0)
@@ -58,9 +80,9 @@ int main(int argc, char **argv)
       goto free_bo;
    }
 
-   status = qfd_pipe_new(device, QFD_CONTEXT_TYPE_3D, 0, &pipe);
-   printf("qfd_submit_context_status=%d handle=%u\n", status,
-          qfd_pipe_handle(pipe));
+   status = qfd_pipe_new(device, QFD_CONTEXT_TYPE_3D, context_flags, &pipe);
+   printf("qfd_submit_context_status=%d handle=%u flags=0x%08x\n", status,
+          qfd_pipe_handle(pipe), context_flags);
    if (status != 0)
    {
       failed = 1;

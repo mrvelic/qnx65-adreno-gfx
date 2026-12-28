@@ -1,0 +1,273 @@
+diff --git a/src/mesa/glapi/glapi/glapi.h b/src/mesa/glapi/glapi/glapi.h
+index 14575cc370c..d3581a4fa88 100644
+--- a/src/mesa/glapi/glapi/glapi.h
++++ b/src/mesa/glapi/glapi/glapi.h
+@@ -75,6 +75,55 @@ _GLAPI_EXPORT extern __THREAD_INITIAL_EXEC void * _mesa_glapi_tls_Context;
+ #if DETECT_OS_WINDOWS && !defined(MAPI_MODE_SHARED_GLAPI)
+ # define GET_DISPATCH() _mesa_glapi_get_dispatch()
+ # define GET_CURRENT_CONTEXT(C)  struct gl_context *C = (struct gl_context *) _mesa_glapi_get_context()
++#elif defined(__QNXNTO__) || defined(__QNX__)
++/* QNX 6.5 GCC uses emulated TLS (--disable-tls), so __thread compiles to
++ * __emutls_get_address() -> dmb + pthread_getspecific() on every GL call and
++ * forces GCC 15 to spill arguments to Krait's Write-Through L1D stack.
++ *
++ * Single-active-GL-thread fast-path assumption:
++ *   When at most one application thread binds a GL context (optionally paired
++ *   with Mesa's glthread worker, which updates only its own TLS slot via
++ *   _mesa_glapi_set_glthread_{dispatch,context}), _qfd_fast_Dispatch and
++ *   _qfd_fast_Context cache the active pointers in hidden globals so hot GL
++ *   calls avoid emutls completely. Cold context-management paths
++ *   (_mesa_make_current, st_api_make_current, st_destroy_context,
++ *   st_api_get_current) read TLS directly via _mesa_glapi_get_context() so an
++ *   unbound thread can never alias the active thread's context. If a second
++ *   application thread binds a context (or QFD_FAST_GLAPI=0 is set), the state
++ *   machine latches permanently to multi-thread/TLS fallback (state 2).
++ */
++extern __attribute__((visibility("hidden"))) struct _glapi_table * _qfd_fast_Dispatch;
++extern __attribute__((visibility("hidden"))) void * _qfd_fast_Context;
++extern __attribute__((visibility("hidden"))) int _qfd_disp_state;
++extern __attribute__((visibility("hidden"))) int _qfd_ctx_state;
++__attribute__((visibility("hidden"), cold, noinline))
++struct _glapi_table * _qfd_get_dispatch_slow(void);
++__attribute__((visibility("hidden"), cold, noinline))
++void * _qfd_get_context_slow(void);
++__attribute__((visibility("hidden")))
++void _qfd_tls_update_context(void *new_ptr);
++__attribute__((visibility("hidden")))
++void _qfd_tls_update_dispatch(struct _glapi_table *eff, int is_noop);
++__attribute__((visibility("hidden")))
++void _mesa_glapi_set_glthread_dispatch(struct _glapi_table *tbl);
++__attribute__((visibility("hidden")))
++void _mesa_glapi_set_glthread_context(void *ptr);
++static inline struct _glapi_table * _qfd_get_dispatch(void)
++{
++   struct _glapi_table *d = __atomic_load_n(&_qfd_fast_Dispatch, __ATOMIC_RELAXED);
++   if (__builtin_expect(d != NULL, 1))
++      return d;
++   return _qfd_get_dispatch_slow();
++}
++static inline void * _qfd_get_context(void)
++{
++   void *c = __atomic_load_n(&_qfd_fast_Context, __ATOMIC_RELAXED);
++   if (__builtin_expect(c != NULL, 1))
++      return c;
++   return _qfd_get_context_slow();
++}
++# define GET_DISPATCH() _qfd_get_dispatch()
++# define GET_CURRENT_CONTEXT(C)  struct gl_context *C = (struct gl_context *) _qfd_get_context()
+ #else
+ # define GET_DISPATCH() _mesa_glapi_tls_Dispatch
+ # define GET_CURRENT_CONTEXT(C)  struct gl_context *C = (struct gl_context *) _mesa_glapi_tls_Context
+diff --git a/src/mesa/glapi/shared-glapi/core.c b/src/mesa/glapi/shared-glapi/core.c
+index 04a0caaef93..ee0a09bb2fe 100644
+--- a/src/mesa/glapi/shared-glapi/core.c
++++ b/src/mesa/glapi/shared-glapi/core.c
+@@ -152,6 +152,25 @@ __THREAD_INITIAL_EXEC struct _glapi_table *_mesa_glapi_tls_Dispatch
+    = (struct _glapi_table *)table_noop_array;
+ __THREAD_INITIAL_EXEC void *_mesa_glapi_tls_Context;
+ 
++#if defined(__QNXNTO__) || defined(__QNX__)
++__attribute__((visibility("hidden")))
++void
++_mesa_glapi_set_glthread_dispatch(struct _glapi_table *tbl)
++{
++   struct _glapi_table *eff = tbl ? tbl : (struct _glapi_table *)table_noop_array;
++   if (__builtin_expect(_mesa_glapi_tls_Dispatch == eff, 1))
++      return;
++   _mesa_glapi_tls_Dispatch = eff;
++}
++
++__attribute__((visibility("hidden")))
++void
++_mesa_glapi_set_glthread_context(void *ptr)
++{
++   _mesa_glapi_tls_Context = ptr;
++}
++#endif
++
+ static int
+ stub_compare(const void *key, const void *elem)
+ {
+@@ -239,6 +258,9 @@ void
+ _mesa_glapi_set_context(void *ptr)
+ {
+    _mesa_glapi_tls_Context = ptr;
++#if defined(__QNXNTO__) || defined(__QNX__)
++   _qfd_tls_update_context(ptr);
++#endif
+ }
+ 
+ /**
+@@ -261,10 +283,21 @@ void
+ _mesa_glapi_set_dispatch(struct _glapi_table *tbl)
+ {
+    static once_flag flag = ONCE_FLAG_INIT;
++#if defined(__QNXNTO__) || defined(__QNX__)
++   struct _glapi_table *eff = tbl ? tbl : (struct _glapi_table *)table_noop_array;
++   int is_noop = (eff == (struct _glapi_table *)table_noop_array);
++   if (_mesa_glapi_tls_Dispatch == eff &&
++       __atomic_load_n(&_qfd_disp_state, __ATOMIC_ACQUIRE) != 0)
++      return;
++   call_once(&flag, entry_patch_public);
++   _mesa_glapi_tls_Dispatch = eff;
++   _qfd_tls_update_dispatch(eff, is_noop);
++#else
+    call_once(&flag, entry_patch_public);
+ 
+    _mesa_glapi_tls_Dispatch =
+       tbl ? tbl : (struct _glapi_table *)table_noop_array;
++#endif
+ }
+ 
+ /**
+diff --git a/src/mesa/glapi/shared-glapi/meson.build b/src/mesa/glapi/shared-glapi/meson.build
+index 6aea4dd8095..569043f837d 100644
+--- a/src/mesa/glapi/shared-glapi/meson.build
++++ b/src/mesa/glapi/shared-glapi/meson.build
+@@ -10,9 +10,14 @@ shared_glapi_mapi_tmp_h = custom_target(
+   capture : true,
+ )
+ 
++libglapi_files = files('core.c')
++if with_qnx_gsl
++  libglapi_files += files('qnx_glapi.c')
++endif
++
+ libglapi = static_library(
+   'glapi',
+-  ['core.c', shared_glapi_mapi_tmp_h],
++  [libglapi_files, shared_glapi_mapi_tmp_h],
+   c_args : [
+     c_msvc_compat_args,
+     '-DMAPI_MODE_SHARED_GLAPI',
+diff --git a/src/mesa/main/context.c b/src/mesa/main/context.c
+index a9907c4209e..b8788859e11 100644
+--- a/src/mesa/main/context.c
++++ b/src/mesa/main/context.c
+@@ -780,7 +780,11 @@ glthread_nop(void)
+    /* This writes the error into the glthread command buffer if glthread is
+     * enabled.
+     */
++#if defined(__QNXNTO__) || defined(__QNX__)
++   CALL_InternalSetError(_mesa_glapi_get_dispatch(), (GL_INVALID_OPERATION));
++#else
+    CALL_InternalSetError(GET_DISPATCH(), (GL_INVALID_OPERATION));
++#endif
+    return 0;
+ }
+ 
+@@ -883,7 +887,11 @@ _mesa_set_dispatch(struct gl_context *ctx, struct _glapi_table *t)
+     */
+    if (ctx->GLThread.enabled &&
+        u_thread_is_self(ctx->GLThread.queue.threads[0])) {
++#if defined(__QNXNTO__) || defined(__QNX__)
++      _mesa_glapi_set_glthread_dispatch(t);
++#else
+       _mesa_glapi_set_dispatch(t);
++#endif
+       return;
+    }
+ 
+@@ -894,10 +902,18 @@ _mesa_set_dispatch(struct gl_context *ctx, struct _glapi_table *t)
+ struct _glapi_table *
+ _mesa_get_dispatch(struct gl_context *ctx)
+ {
++#if defined(__QNXNTO__) || defined(__QNX__)
++   struct _glapi_table *disp = _mesa_glapi_get_dispatch();
++   if (ctx->Dispatch.Trace && disp == ctx->Dispatch.Trace)
++      return ctx->Dispatch.RealPublished;
++
++   return disp;
++#else
+    if (ctx->Dispatch.Trace && GET_DISPATCH() == ctx->Dispatch.Trace)
+       return ctx->Dispatch.RealPublished;
+ 
+    return GET_DISPATCH();
++#endif
+ }
+ 
+ bool
+@@ -1452,7 +1468,11 @@ _mesa_make_current( struct gl_context *newCtx,
+                     struct gl_framebuffer *drawBuffer,
+                     struct gl_framebuffer *readBuffer )
+ {
++#if defined(__QNXNTO__) || defined(__QNX__)
++   struct gl_context *curCtx = (struct gl_context *)_mesa_glapi_get_context();
++#else
+    GET_CURRENT_CONTEXT(curCtx);
++#endif
+ 
+    /* Check that the context's and framebuffer's visuals are compatible.
+     */
+diff --git a/src/mesa/main/glthread.c b/src/mesa/main/glthread.c
+index bbde478dbcd..a9f8d2ccda5 100644
+--- a/src/mesa/main/glthread.c
++++ b/src/mesa/main/glthread.c
+@@ -121,7 +121,11 @@ glthread_unmarshal_batch(void *job, void *gdata, int thread_index)
+       glthread_update_global_locking(ctx);
+ 
+    /* Execute the GL calls. */
++#if defined(__QNXNTO__) || defined(__QNX__)
++   _mesa_glapi_set_glthread_dispatch(ctx->Dispatch.Current);
++#else
+    _mesa_glapi_set_dispatch(ctx->Dispatch.Current);
++#endif
+ 
+    /* Here we lock the mutexes once globally if possible. If not, we just
+     * fallback to the individual API calls doing it.
+@@ -190,7 +194,11 @@ glthread_thread_initialization(void *job, void *gdata, int thread_index)
+    struct gl_context *ctx = (struct gl_context*)job;
+ 
+    st_set_background_context(ctx, &ctx->GLThread.stats);
++#if defined(__QNXNTO__) || defined(__QNX__)
++   _mesa_glapi_set_glthread_context(ctx);
++#else
+    _mesa_glapi_set_context(ctx);
++#endif
+ }
+ 
+ static void
+diff --git a/src/mesa/state_tracker/st_context.c b/src/mesa/state_tracker/st_context.c
+index cb3775d54d8..3be66bab4da 100644
+--- a/src/mesa/state_tracker/st_context.c
++++ b/src/mesa/state_tracker/st_context.c
+@@ -872,7 +872,11 @@ st_destroy_context(struct st_context *st)
+    struct gl_framebuffer *save_readbuffer;
+ 
+    /* Save the current context and draw/read buffers*/
++#if defined(__QNXNTO__) || defined(__QNX__)
++   struct gl_context *save_ctx = (struct gl_context *)_mesa_glapi_get_context();
++#else
+    GET_CURRENT_CONTEXT(save_ctx);
++#endif
+    if (save_ctx) {
+       save_drawbuffer = save_ctx->WinSysDrawBuffer;
+       save_readbuffer = save_ctx->WinSysReadBuffer;
+diff --git a/src/mesa/state_tracker/st_manager.c b/src/mesa/state_tracker/st_manager.c
+index 9af523a90a9..890355edb87 100644
+--- a/src/mesa/state_tracker/st_manager.c
++++ b/src/mesa/state_tracker/st_manager.c
+@@ -1091,7 +1091,11 @@ st_api_create_context(struct pipe_frontend_screen *fscreen,
+ struct st_context *
+ st_api_get_current(void)
+ {
++#if defined(__QNXNTO__) || defined(__QNX__)
++   struct gl_context *ctx = (struct gl_context *)_mesa_glapi_get_context();
++#else
+    GET_CURRENT_CONTEXT(ctx);
++#endif
+ 
+    return ctx ? ctx->st : NULL;
+ }
+@@ -1196,7 +1200,11 @@ st_api_make_current(struct st_context *st,
+       st_framebuffers_purge(st);
+    }
+    else {
++#if defined(__QNXNTO__) || defined(__QNX__)
++      struct gl_context *ctx = (struct gl_context *)_mesa_glapi_get_context();
++#else
+       GET_CURRENT_CONTEXT(ctx);
++#endif
+ 
+       if (ctx) {
+          /* Before releasing the context, release its associated

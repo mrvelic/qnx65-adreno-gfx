@@ -1,137 +1,136 @@
-# QNX Freedreno A3xx port
+# QNX Freedreno A3xx Port (Audi MHI2Q / Adreno 320)
 
-This directory contains an offline/QEMU-validated native Mesa Freedreno path
-for the MU1316 APQ8064/Adreno 320 head unit.  It is not deployed to the HU or
-the RetroArch package, and it is not yet a complete EGL/GLES2 replacement.
+Native Mesa Freedreno A3xx (OpenGL ES 3.0 / EGL 1.4) userspace driver for the
+Audi MHI2Q head unit (APQ8064 / Adreno 320 / QNX 6.5.0), running directly over
+the stock `/proc/boot/libGSLUser.so` → `/dev/kgsl-3D` → `GSLKernel-A320.so`
+transport alongside Audi's Kanzi HMI.
 
 ## Architecture
 
 ```text
-Mesa state tracker / GLES2 (future integration)
+Applications / Games / dEQP-GLES2/3
         |
-Gallium Freedreno A3xx + IR3
+libEGL.so.1 + libGLESv2.so.1  (mesa-overlay/gallium/qnx_egl.c)
         |
-Mesa fd_device / fd_pipe / fd_bo / fd_submit QNX backend
+Mesa State Tracker + Gallium Freedreno A3xx + IR3  (OpenGL ES 3.0)
         |
-qfd winsys
+Mesa QNX DRM Backend  (mesa-overlay/qnx/qnx_{device,pipe,bo,ringbuffer_sp}.c)
         |
-stock libGSLUser.so
+qfd winsys  (qfd_winsys.{h,c} + ../gsl-abi/qnx_gsl_abi.h)
+        |
+stock /proc/boot/libGSLUser.so + /proc/boot/libscreen.so.1
         |
 /dev/kgsl-3D -> GSLKernel-A320.so -> Adreno 320
 ```
 
-The port is pinned to Mesa commit
-`479773c7e4264506f2d9ec4bf15c6bf677f0d67a`.  `mesa-qnx.patch`, the Meson
-cross file and the overlays in this directory are sufficient to apply the QNX
-changes to a clean checkout and repeat the ARM build.
+Pinned Mesa commit: `479773c7e4264506f2d9ec4bf15c6bf677f0d67a`.
+`patches/` (a numbered, topic-scoped series applied in sorted order),
+`mesa-qnx-armv7.ini`, and `mesa-overlay/` reproduce the full QNX ARMv7 build
+from a clean Mesa checkout.
 
-## What is implemented
+---
 
-`qfd_winsys.[ch]` implements the recovered GSL transport boundary:
+## Verified Hardware & QFD Context Invariants (Live MHI2Q HU)
 
-- dynamic loading of the stock MU1316 `libGSLUser.so` exports;
-- device info and 3D context lifecycle;
-- BO allocation, CPU mapping, 32-bit GPU VA and cache operations;
-- bounded IB submission with BO ownership/range/alignment checks;
-- timestamp read/wait with rollover-safe comparison;
-- injectable dispatch for host tests.
+These invariants were verified against `GSLKernel-A320.so`, `OpenGLES20.so`,
+`eglsub-screen.so`, and live hardware runs on MU1316/MU1329:
 
-`qfd_drmif_bridge.[ch]` and `mesa-overlay/qnx/` implement Mesa's
-`fd_device`, `fd_pipe`, `fd_bo`, ringbuffer, reloc, submit and fence model on
-top of that transport.  The QNX Mesa configuration intentionally builds only
-the relevant A3xx Gallium backend and IR3 compiler.  The shader disk cache is
-disabled because QNX 6.5 lacks the ELF build-id enumeration used by current
-Mesa.  The QNX patch also initializes and destroys the `u_trace_flush` queue
-fence explicitly.  Without that lifecycle, Mesa's first asynchronous trace
-queue job asserts on QNX (the Linux futex fence happens to tolerate a
-zero-filled object).
+1. **Context creation flags (`QFD_CONTEXT_FLAGS_FREEDRENO_DEFAULT = 0x02`):**
+   - Set **`NO_GMEM_ALLOC` (`0x02`) only**.
+   - **Never set `PREAMBLE` (`0x10`)**: without a separate preamble IB, QNX GSL
+     treats `ibs[0]` as a context-switch preamble and **silently skips `ibs[0]`**
+     whenever our context stays active on the GPU (retiring the timestamp with
+     `ret=0` and zero GSL errors). Freedreno's `fd3_emit_restore()` already
+     restores all A320 state at the start of every batch.
+   - **Never set `TRASH_STATE` (`0x20`)**: triggers debug register trashing on
+     every switch.
+2. **BO allocation & cacheability (`QFD_MEMFLAGS_FREEDRENO_DEFAULT = 0x000c0000`):**
+   - Bits `[23:16]` are the alignment exponent (`0x000c0000` = 4 KiB align,
+     *not* writeback).
+   - Bits `[27:26]` are cache mode, and in `GSLKernel-A320.so`
+     (`kgsl_pers_allocpmem`) **only bit 27 (`0x08000000`) has any effect**
+     (bit 27 set → cached `pmem` `0x410`; clear → uncached `pmem` `0x10`).
+   - Stock `OpenGLES20.so` allocates every GPU buffer as uncached + 4 KiB
+     aligned (`0x000c0000`). `qnx_clean_bo()` gates `QFD_CACHE_CLEAN` on bit 27
+     and issues `__sync_synchronize()` before submit.
+3. **Cache maintenance & `FD_BO_STATE_IDLE` readback:**
+   - External SMMU-imported QNX Screen buffers return `-1` from
+     `gsl_memory_cacheoperation`; `qfd_bo_cache()` uses `munlock()` followed by
+     `msync(..., 0x02000000 | MS_SYNC/MS_INVALIDATE)` (`MS_CACHE_ONLY`),
+     matching `GSLKernel-A320.so` and `eglsub-screen.so`.
+   - `patches/02-qnx-drm-winsys-hooks.patch` ensures `fd_bo_cpu_prep()` still
+     calls `qnx_bo_cpu_prep()` on `FD_BO_PREP_READ` even when
+     `state == FD_BO_STATE_IDLE`.
+4. **Submit, timestamps & BO destruction:**
+   - `gsl_command_issueib_sync` `timestamp` is persisted in/out on `qnx_pipe`
+     (`last_timestamp`), matching `OpenGLES20.so` (`rb_cmdbuffer_issue`).
+   - `FD_TIMESTAMP` reads `gsl_command_readtimestamp` id `3` (last-issued; id `2`
+     is CP-retired).
+   - Merged submits exceeding `QFD_MAX_SUBMIT_IBS` (`256`) are chunked instead
+     of failing `-E2BIG`.
+   - `qnx_bo_destroy()` waits on all `bo->fences` before `qfd_bo_del()` because
+     QNX GSL does not refcount non-IB BOs per submit.
+5. **QNX Screen zero-copy swapchain (`qnx_egl.c`):**
+   - Use **2 or 3** Screen buffers (3 is fastest; **never 4**, which triggers
+     `EGL_BAD_ALLOC` and hangs the unit).
+   - Buffers are imported zero-copy via `gsl_smmu_map(vaddr, stride * ((h + 31) & ~31), 0, 0, &gpuaddr, 0x1600)` and unmapped with 3-arg `gsl_smmu_unmap(gpuaddr, size, 0)`.
+   - `qnx_egl_SwapBuffers()` flushes the backbuffer (`flush_resource()` +
+     `st_context_flush()`), posts with `screen_post_window(..., 0)`, rotates
+     `cur_idx` via `SCREEN_PROPERTY_RENDER_BUFFERS` (`0x25`), bumps
+     `surf->base.stamp`, and calls `st_context_invalidate_state(st, ST_INVALIDATE_FB_STATE)`.
+   - EGL current context/surfaces/error are `__thread` TLS.
 
-Raw GSL context/allocation/submit flags remain explicit.  Zero flags work in
-the QEMU resource manager, but that is not evidence that the same flags and
-cache policy are correct on the physical HU.
+---
 
-## Verified offline
+## Build, Test & Deploy
 
-Run the complete local sequence with:
-
+### 1. Host Mock-GSL Unit Tests
 ```sh
-tools/qnx-freedreno/test-host.sh
-tools/qnx-freedreno/build-qnx.sh
-tools/qnx-freedreno/build-mesa-qnx.sh
-tools/qnx-freedreno/run-qemu.sh
+./mesa-freedreno/test-host.sh
 ```
+Verifies BO/context/cache/SMMU contracts, external BO cache ops, and 128/256/257-IB
+submit boundaries.
 
-The QEMU run currently verifies:
+### 2. Cross-Build Mesa Freedreno A3xx (`libEGL.so.1` + `libGLESv2.so.1`)
+```sh
+./mesa-freedreno/build-mesa-qnx.sh
+# or via top-level wrapper:
+./build.sh mesa
+```
+Outputs stripped libraries and `qnx-freedreno-gles2-bench` into
+`dist/mesa-freedreno/` (with unstripped `.debug` symbols in `dist/symbols/`).
 
-- GSL device info reports Adreno 320 and 512 KiB GMEM;
-- allocation/map/cache/free and context/timestamp lifecycle;
-- NOP submit, `CP_MEM_WRITE` readback and a synthetic IR3 triangle command
-  stream containing `CP_DRAW_INDX_2`;
-- the DRMIF-shaped BO/reloc/submit/fence path with canary readback;
-- Mesa `fd_screen_create()` reports `FD320`, creates a real Gallium Freedreno
-  context, compiles a clear through the normal asynchronous path, submits the
-  generated A3xx command stream and observes its fence retire.
+### 3. On-Target EGL/Swapchain Regression Test (`qfd_egl_selftest`)
+Exercises 3-buffer swap + `glFlush` + `glReadPixels`, `DEPTH24_STENCIL8` FBO +
+`glBlitFramebuffer -> FBO 0`, BO churn + `eglWaitClient`, multi-threaded EGL TLS
+isolation, `eglQueryString(EGL_NO_DISPLAY)` (`EGL_BAD_DISPLAY`), and
+`eglDestroySurface` while current.
 
-The probe has two explicit modes.  `--qemu-only` requires the Mesa submit and
-fence to pass, but reports the final pixel readback as `SKIP`: this QEMU
-translator keeps render targets in a host OpenGL FBO instead of copying them
-back to the guest BO.  `--hardware` treats mapping failure or any pixel other
-than approximately `{64,128,191,255}` as a test failure.  Therefore the QEMU
-result is command-path evidence, not proof that the physical Adreno rendered
-the right pixels.
+### 4. Khronos dEQP (`deqp-gles2` / `deqp-gles3`)
+Reproducible build recipe and HU runner live under `deqp/`:
+- Uses the shallow git submodule `third_party/vk-gl-cts` pinned to `VK-GL-CTS`
+  tag `opengl-es-cts-3.2.14.0` (staged and patched into gitignored
+  `build/deqp-qnx/cts` during build so the submodule stays clean), with custom
+  pbuffer platform `targets/qnx-mib2q/` and `vk-gl-cts-3.2.14.0-qnx-gles-only.patch`.
+- Links with `-static-libstdc++ -static-libgcc` to avoid a QNX 6.5 `ldqnx.so.2`
+  `R_ARM_COPY` SIGSEGV on `std::cout`.
+- Init submodule (optional; `build-deqp-qnx.sh` auto-inits if absent):
+  `git submodule update --init --depth 1 third_party/vk-gl-cts`
+- Build & package: `./deqp/build-deqp-qnx.sh`
+- Run on HU (per-branch to stay under the 116 MB free RAM budget):
+  `QFD_GL_LIB_DIR=/ramdisk/mesa_new /fs/sda0/deqp/run-deqp.sh smoke` / `gles2` / `gles3`.
 
-The Mesa-linked probe is too large for this BSP's boot IFS.  `run-qemu.sh`
-therefore creates a disposable QNX6 image, loads it at physical `0xd1000000`,
-mounts it read-only and leaves the original firmware/QEMU images untouched.
-Serial logs, IFS/QFS sizes and hashes are retained in
-`build/qnx-freedreno/qemu-runs/run-*`; each successful run also contains a
-compact `validation-summary.txt`.
+---
 
-An optional host-FBO trace is retained in
-`build/qnx-freedreno/diagnostics/mesa-clear-host-fbo-20260909/`.  Its 16x16
-target changes from black to white rather than the requested clear color,
-while the guest BO remains zero.  This documents an incomplete QEMU
-PM4-to-OpenGL translation path and is deliberately not counted as a render
-pass.
+## Live HU Verification Summary (2026-12-04)
 
-Static build outputs are in `build/qnx-freedreno/mesa-static/`:
-
-- `libfreedreno_qnx_drm.a`;
-- `libfreedreno_qnx_winsys.a`;
-- `libfreedreno_ir3.a`;
-- `libfreedreno_a3xx_gallium.a`;
-- stripped and debug variants of `qnx-freedreno-screen-probe`;
-- `SHA256SUMS` and `MESA_COMMIT`.
-
-The standalone QNX transport artifacts in `build/qnx-freedreno/` have their
-own `SHA256SUMS` manifest.
-
-The checksums are artifact integrity records, not a promise of bit-identical
-archives: QNX `ar`, ELF build IDs and absolute debug paths can differ between
-build directories.
-
-## What is not proven yet
-
-QEMU proves API wiring and command-path correctness; it does not measure real
-Adreno performance, physical cache coherency, Screen presentation latency or
-PPSSPP frame rate.  It also does not prove Mesa's requested color reached a
-physical render target.  There is no QNX Screen buffer import/present path and
-no EGL/GLES2 frontend in this port yet.  PPSSPP remains excluded from the HU
-package, and nothing here is installed or started on the offline HU.
-
-## Remaining HU gates
-
-1. Run the non-submitting info probe on the HU.
-2. Validate allocation flags, mappings and cache clean/invalidate with no IB.
-3. Validate context creation, remembering that context handle `0` is valid.
-4. Run `qnx-freedreno-screen-probe --hardware`: submit the Mesa-generated
-   offscreen clear, wait with the bounded fence timeout and require the strict
-   `{64,128,191,255}` CPU readback; do not attach a Screen buffer yet.
-5. Run a Mesa-generated offscreen triangle and read it back after the clear
-   gate passes.
-6. Implement and validate QNX Screen buffer import/present and synchronization.
-7. Expose EGL/GLES2, then profile the same RetroArch/PPSSPP workload matrix
-   against the stock driver.
-
-No performance or packaging claim should be made before gates 1-6 pass on the
-physical unit.
+| Suite | Result |
+| --- | --- |
+| `qfd_winsys_selftest` (host mock GSL) | **PASS** |
+| `qfd_egl_selftest` (HU 1024×480 3-buf zero-copy) | **PASS (5/5)** |
+| `dEQP-GLES2.info.*` (HU 256×256 pbuffer) | **PASS (6/6)** |
+| `dEQP-GLES2.functional.prerequisite.*` (HU) | **PASS (3/3)** |
+| `qnx-freedreno-gles2-bench` `draws_1000` (HU) | **155.1 FPS** (`6.45 ms`) |
+| `qnx-freedreno-gles2-bench` `uniform_1000` (HU) | **70.4 FPS** (`14.20 ms`) |
+| `qnx-freedreno-gles2-bench` `ppsspp_like` (HU) | **62.1 FPS** (`16.11 ms` vs stock `22.99 ms` / `43.5 FPS`) |
+| `qnx-freedreno-gles2-bench` `ppsspp_optimized` (HU) | **106.8 FPS** (`9.37 ms`) |

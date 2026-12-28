@@ -1,0 +1,79 @@
+diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+index 7f50fccba80..7695abcbb2b 100644
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+@@ -310,8 +310,14 @@ should_defer(struct fd_submit *submit)
+ {
+    struct fd_submit_sp *fd_submit = to_fd_submit_sp(submit);
+ 
++   static int max_bos = -1;
++   if (unlikely(max_bos < 0)) {
++      const char *env = getenv("QFD_DEFER_MAX_BOS");
++      max_bos = env ? atoi(env) : 128;
++   }
++
+    /* if too many bo's, it may not be worth the CPU cost of submit merging: */
+-   if (fd_submit->nr_bos > 30)
++   if (fd_submit->nr_bos > (unsigned)max_bos)
+       return false;
+ 
+    /* On the kernel side, with 32K ringbuffer, we have an upper limit of 2k
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_draw.c b/src/gallium/drivers/freedreno/a3xx/fd3_draw.c
+index 721eba3f1bd..f4057164af6 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_draw.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_draw.c
+@@ -169,12 +169,14 @@ fd3_draw_vbo(struct fd_context *ctx, const struct pipe_draw_info *info,
+    draw_impl(ctx, ctx->batch->draw, &emit, index_offset);
+ 
+    /* and now binning pass: */
+-   emit.binning_pass = true;
+-   emit.emitted_indirect = false;
+-   emit.dirty = dirty & ~(FD_DIRTY_BLEND);
+-   emit.vs = NULL; /* we changed key so need to refetch vs */
+-   emit.fs = NULL;
+-   draw_impl(ctx, ctx->batch->binning, &emit, index_offset);
++   if (fd_binning_enabled) {
++      emit.binning_pass = true;
++      emit.emitted_indirect = false;
++      emit.dirty = dirty & ~(FD_DIRTY_BLEND);
++      emit.vs = NULL; /* we changed key so need to refetch vs */
++      emit.fs = NULL;
++      draw_impl(ctx, ctx->batch->binning, &emit, index_offset);
++   }
+ 
+    fd_context_all_clean(ctx);
+ 
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_emit.c b/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
+index ea7241b0158..0d24dd2c354 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
+@@ -52,8 +52,8 @@ fd3_emit_const_user(struct fd_ringbuffer *ring,
+                      CP_LOAD_STATE_0_NUM_UNIT(sizedwords / 2));
+    OUT_RING(ring, CP_LOAD_STATE_1_EXT_SRC_ADDR(0) |
+                      CP_LOAD_STATE_1_STATE_TYPE(ST_CONSTANTS));
+-   for (int i = 0; i < sizedwords; i++)
+-      OUT_RING(ring, dwords[i]);
++   memcpy(ring->cur, dwords, sizedwords * sizeof(uint32_t));
++   ring->cur += sizedwords;
+ }
+ 
+ static void
+diff --git a/src/gallium/drivers/freedreno/ir3/ir3_const.h b/src/gallium/drivers/freedreno/ir3/ir3_const.h
+index 25bc44bba6a..f171e336dd2 100644
+--- a/src/gallium/drivers/freedreno/ir3/ir3_const.h
++++ b/src/gallium/drivers/freedreno/ir3/ir3_const.h
+@@ -63,6 +63,14 @@ ring_wfi(struct fd_batch *batch, struct fd_ringbuffer *ring) assert_dt
+    if (is_stateobj(ring))
+       return;
+ 
++   static int skip_const_wfi = -1;
++   if (unlikely(skip_const_wfi < 0)) {
++      const char *env = getenv("QFD_SKIP_CONST_WFI");
++      skip_const_wfi = (!env || strcmp(env, "0") != 0) ? 1 : 0;
++   }
++   if (skip_const_wfi)
++      return;
++
+    fd_wfi(batch, ring);
+ }
+ 

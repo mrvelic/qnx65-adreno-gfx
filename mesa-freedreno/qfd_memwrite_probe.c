@@ -2,11 +2,26 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define QFD_A3XX_CP_MEM_WRITE 0x3du
 #define QFD_TYPE3_HEADER(opcode, payload_dwords)                              \
    (0xc0000000u | (((payload_dwords) - 1u) << 16) | ((opcode) << 8))
+
+static uint32_t qfd_env_u32(const char *name, uint32_t fallback)
+{
+   const char *val = getenv(name);
+   char *end = NULL;
+   unsigned long parsed;
+
+   if (val == NULL || val[0] == '\0')
+      return fallback;
+   parsed = strtoul(val, &end, 0);
+   if (end == val || *end != '\0')
+      return fallback;
+   return (uint32_t)parsed;
+}
 
 int main(int argc, char **argv)
 {
@@ -21,18 +36,26 @@ int main(int argc, char **argv)
    qfd_ib_t ib;
    uint32_t *result;
    uint32_t *commands;
+   uint32_t context_flags = qfd_env_u32("QFD_CONTEXT_FLAGS",
+                                        QFD_CONTEXT_FLAGS_FREEDRENO_DEFAULT);
    uint32_t timestamp = 0;
    uint32_t i;
+   int is_hardware;
    int status;
    int failed = 0;
 
-   if (argc != 2 || strcmp(argv[1], "--qemu-only") != 0)
+   if (argc != 2 ||
+       (strcmp(argv[1], "--qemu-only") != 0 &&
+        strcmp(argv[1], "--hardware") != 0))
    {
-      fputs("qfd_memwrite_probe: REFUSED (requires --qemu-only)\n", stderr);
+      fputs("qfd_memwrite_probe: REFUSED (requires --qemu-only or --hardware)\n",
+            stderr);
       return 2;
    }
+   is_hardware = strcmp(argv[1], "--hardware") == 0;
 
-   puts("qfd_memwrite_probe_mode=qemu_only_cp_mem_write_readback");
+   printf("qfd_memwrite_probe_mode=%s_cp_mem_write_readback\n",
+          is_hardware ? "hardware" : "qemu_only");
    status = qfd_device_open(NULL, 0, 0, &device);
    printf("qfd_memwrite_device_open_status=%d\n", status);
    if (status != 0)
@@ -80,9 +103,9 @@ int main(int argc, char **argv)
    if (failed)
       goto free_ib;
 
-   status = qfd_pipe_new(device, QFD_CONTEXT_TYPE_3D, 0, &pipe);
-   printf("qfd_memwrite_context_status=%d handle=%u\n", status,
-          qfd_pipe_handle(pipe));
+   status = qfd_pipe_new(device, QFD_CONTEXT_TYPE_3D, context_flags, &pipe);
+   printf("qfd_memwrite_context_status=%d handle=%u flags=0x%08x\n", status,
+          qfd_pipe_handle(pipe), context_flags);
    if (status != 0)
    {
       failed = 1;

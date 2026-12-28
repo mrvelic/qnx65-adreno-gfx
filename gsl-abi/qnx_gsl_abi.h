@@ -106,6 +106,29 @@ enum qnx_gsl_wire_constants {
    QNX_GSL_IO_MSG_MGRID = 0xf000
 };
 
+/* Verified MHI2Q GSLKernel-A320.so (0x10788) context creation flags. */
+#define QNX_GSL_CONTEXT_FLAG_NO_GMEM_ALLOC     0x00000002u
+#define QNX_GSL_CONTEXT_FLAG_SAVE_GMEM         0x00000008u
+#define QNX_GSL_CONTEXT_FLAG_PREAMBLE          0x00000010u
+#define QNX_GSL_CONTEXT_FLAG_TRASH_STATE       0x00000020u
+#define QNX_GSL_CONTEXT_FLAG_USER_GENERATED_TS 0x00000080u
+
+/* Verified MHI2Q GSLKernel-A320.so (0x34304 / 0x30118) memory allocation flags. */
+#define QNX_GSL_MEMFLAGS_UNCACHED              0x00000000u
+#define QNX_GSL_MEMFLAGS_WRITECOMBINE          0x04000000u
+#define QNX_GSL_MEMFLAGS_WRITETHROUGH          0x08000000u
+#define QNX_GSL_MEMFLAGS_WRITEBACK             0x0c000000u
+#define QNX_GSL_MEMFLAGS_GPUREADWRITE          0x00000000u
+#define QNX_GSL_MEMFLAGS_ALIGN_4K              0x000c0000u
+
+/* Verified MHI2Q GSLKernel-A320.so (0x304b4) cache operation flags. */
+#define QNX_GSL_CACHE_CLEAN                    0x1u
+#define QNX_GSL_CACHE_INVALIDATE               0x2u
+#define QNX_GSL_CACHE_FLUSH                    0x3u
+
+/* Verified MHI2Q eglsub-screen.so (0x48e4) SMMU map flags. */
+#define QNX_GSL_SMMU_FLAGS_EGLSUB_SCREEN       0x00001600u
+
 /* Evidence-backed public signatures needed by an initial standalone probe. */
 typedef int32_t (*qnx_gsl_library_open_fn)(uint32_t flags);
 typedef int32_t (*qnx_gsl_library_close_fn)(void);
@@ -115,6 +138,7 @@ typedef qnx_gsl_handle32_t (*qnx_gsl_device_open_fn)(uint32_t device_id,
 typedef int32_t (*qnx_gsl_device_close_fn)(qnx_gsl_handle32_t device);
 typedef int32_t (*qnx_gsl_device_getinfo_fn)(qnx_gsl_handle32_t device,
                                              void *info32);
+typedef int32_t (*qnx_gsl_device_send_swap_buffer_msg_fn)(int swap_interval);
 typedef qnx_gsl_handle32_t (*qnx_gsl_context_create_fn)(
       qnx_gsl_handle32_t device, uint32_t context_type, uint32_t flags);
 typedef int32_t (*qnx_gsl_context_destroy_fn)(qnx_gsl_handle32_t device,
@@ -126,6 +150,11 @@ typedef int32_t (*qnx_gsl_memory_free_pure_fn)(qnx_gsl_memdesc32_t *memdesc);
 typedef int32_t (*qnx_gsl_memory_cacheoperation_fn)(
       qnx_gsl_memdesc32_t *memdesc, uint32_t offsetbytes,
       uint32_t sizebytes, uint32_t operation);
+typedef int32_t (*qnx_gsl_smmu_map_fn)(void *vaddr, uint32_t size,
+                                       uint32_t offset, uint32_t reserved,
+                                       uint32_t *gpuaddr_out, uint32_t flags);
+typedef int32_t (*qnx_gsl_smmu_unmap_fn)(uint32_t gpuaddr, uint32_t size,
+                                         uint32_t flags);
 typedef int32_t (*qnx_gsl_command_issueib_sync_fn)(
       qnx_gsl_handle32_t device, qnx_gsl_handle32_t context,
       const qnx_gsl_direct_ib32_t *ibs, uint32_t num_ibs,

@@ -1,0 +1,54 @@
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index 2f5ac1e6802..dac7b0cedf2 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -743,10 +743,14 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
+ 
+    assert(trans->b.staging == NULL); /* for threaded context only */
+ 
+-   /* Don't use pool_transfers_unsync. We are always in the driver
+-    * thread. Freeing an object into a different pool is allowed.
+-    */
+-   slab_free(&ctx->transfer_pool, ptrans);
++   if (ptrans->usage & PIPE_MAP_THREAD_SAFE) {
++      free(trans);
++   } else {
++      /* Don't use pool_transfers_unsync. We are always in the driver
++       * thread. Freeing an object into a different pool is allowed.
++       */
++      slab_free(&ctx->transfer_pool, ptrans);
++   }
+ }
+ 
+ static void
+@@ -1011,7 +1015,7 @@ improve_transfer_map_usage(struct fd_context *ctx, struct fd_resource *rsc,
+       usage |= PIPE_MAP_DISCARD_WHOLE_RESOURCE;
+    }
+ 
+-   if (usage & TC_TRANSFER_MAP_THREADED_UNSYNC)
++   if (usage & (TC_TRANSFER_MAP_THREADED_UNSYNC | PIPE_MAP_THREAD_SAFE))
+       usage |= PIPE_MAP_UNSYNCHRONIZED;
+ 
+    if (!(usage &
+@@ -1049,7 +1053,10 @@ fd_resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+       return NULL;
+    }
+ 
+-   if (usage & TC_TRANSFER_MAP_THREADED_UNSYNC) {
++   if (usage & PIPE_MAP_THREAD_SAFE) {
++      struct fd_transfer *t = CALLOC_STRUCT(fd_transfer);
++      ptrans = t ? &t->b.b : NULL;
++   } else if (usage & TC_TRANSFER_MAP_THREADED_UNSYNC) {
+       ptrans = slab_zalloc(&ctx->transfer_pool_unsync);
+    } else {
+       ptrans = slab_zalloc(&ctx->transfer_pool);
+@@ -1078,6 +1085,9 @@ fd_resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+ 
+    if (ret) {
+       *pptrans = ptrans;
++   } else if (usage & PIPE_MAP_THREAD_SAFE) {
++      pipe_resource_reference(&ptrans->resource, NULL);
++      free(trans);
+    } else {
+       fd_resource_transfer_unmap(pctx, ptrans);
+    }

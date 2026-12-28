@@ -1,0 +1,146 @@
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index b2b24c8c37a..8fb0f4f0f94 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -42,7 +42,7 @@ add_gpus([
+         tile_max_h   = max_bitfield_val(9, 5, 5),
+         num_vsc_pipes = 8,
+         cs_shared_mem_size = 32 * 1024,
+-        num_sp_cores = 0, # TODO
++        num_sp_cores = 4,
+         wave_granularity = 2,
+         fibers_per_sp = 0, # TODO
+         threadsize_base = 8,
+diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
+index aed282cabc4..eacc1abb162 100644
+--- a/src/freedreno/ir3/ir3_compiler.c
++++ b/src/freedreno/ir3/ir3_compiler.c
+@@ -354,8 +354,8 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
+        */
+       compiler->reg_size_vec4 = 48;
+    } else {
+-      /* TODO: confirm this */
+-      compiler->reg_size_vec4 = 96;
++      /* Adreno 320 has 48 vec4 registers per SP (matching a4xx/a5xx). */
++      compiler->reg_size_vec4 = 48;
+    }
+ 
+    if (compiler->gen >= 4) {
+@@ -435,7 +435,13 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
+    /* 16-bit ALU op generation is mostly controlled by frontend compiler options, but
+     * this core NIR option enables some optimizations of 16-bit operations.
+     */
+-   if (compiler->gen >= 5 && !(ir3_shader_debug & IR3_DBG_NOFP16))
++   static int a3xx_fp16 = -1;
++   if (unlikely(a3xx_fp16 < 0)) {
++      const char *env = getenv("QFD_A3XX_FP16");
++      a3xx_fp16 = (!env || strcmp(env, "0") != 0) ? 1 : 0;
++   }
++   if ((compiler->gen >= 5 || (compiler->gen == 3 && a3xx_fp16)) &&
++       !(ir3_shader_debug & IR3_DBG_NOFP16))
+       compiler->nir_options.support_16bit_alu = true;
+ 
+    compiler->nir_options.support_indirect_inputs =
+diff --git a/src/freedreno/ir3/ir3_cp.c b/src/freedreno/ir3/ir3_cp.c
+index 6fd9955fe1d..bb0ba4ecf8a 100644
+--- a/src/freedreno/ir3/ir3_cp.c
++++ b/src/freedreno/ir3/ir3_cp.c
+@@ -131,6 +131,11 @@ lower_immed(struct ir3_cp_ctx *ctx, struct ir3_instruction *instr, unsigned n,
+    if (!(new_flags & IR3_REG_IMMED))
+       return false;
+ 
++   /* A3xx-A5xx lack SP_MODE_CNTL.CONSTANT_DEMOTION_ENABLE: half-const reads
++    * (hcN.x) do not demote 32-bit consts, so keep 16-bit immeds in a mov. */
++   if ((new_flags & IR3_REG_HALF) && ctx->shader->compiler->gen < 6)
++      return false;
++
+    new_flags &= ~IR3_REG_IMMED;
+    new_flags |= IR3_REG_CONST;
+ 
+@@ -369,7 +374,9 @@ reg_cp(struct ir3_cp_ctx *ctx, struct ir3_instruction *instr,
+       } else if (try_swap_cat3_two_srcs(instr, n, new_flags)) {
+          return true;
+       }
+-   } else if ((is_same_type_mov(src) || is_const_mov(src) || is_const_vec(src)) &&
++   } else if ((is_same_type_mov(src) ||
++               (is_const_mov(src) && ctx->shader->compiler->gen >= 6) ||
++               is_const_vec(src)) &&
+               /* cannot collapse const/immed/etc into control flow: */
+               opc_cat(instr->opc) != 0) {
+       /* immed/const/etc cases, which require some special handling: */
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index 55503cf2655..9744fc46c09 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -1039,6 +1039,12 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
+ 
+       /* This should come after input lowering, to opportunistically lower non-mediump outputs. */
+       NIR_PASS(_, s, nir_lower_mediump_io, nir_var_shader_out, 0, false);
++   } else if (compiler->gen == 3 && s->info.stage == MESA_SHADER_FRAGMENT &&
++              compiler->nir_options.support_16bit_alu &&
++              !(ir3_shader_debug & IR3_DBG_NOFP16)) {
++      /* Lower mediump FS outputs to 16-bit so fd3_program sets
++       * SP_FS_MRT_REG_HALF_PRECISION and avoids redundant f2f32 tail covs. */
++      NIR_PASS(_, s, nir_lower_mediump_io, nir_var_shader_out, 0, false);
+    }
+ 
+    {
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_program.c b/src/gallium/drivers/freedreno/a3xx/fd3_program.c
+index c2fc3250764..b30cac0881c 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_program.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_program.c
+@@ -176,8 +176,17 @@ fd3_program_emit(struct fd_ringbuffer *ring, struct fd3_emit *emit, int nr,
+     * emitted if frag-prog is dirty vs if vert-prog is dirty..
+     */
+ 
++   /* Match V@127.0 FUN_000b70cc: use FOUR_QUADS by default, dropping to
++    * TWO_QUADS when (half_regs + 2 * full_regs) > 64 to preserve SP wave
++    * occupancy on register-heavy fragment shaders. */
++   enum a3xx_threadsize fs_threadsize = FOUR_QUADS;
++   if (!emit->binning_pass && qfd_v127_hw_regs() &&
++       ((fsi->max_half_reg + 1) + 2 * (fsi->max_reg + 1)) > 64) {
++      fs_threadsize = TWO_QUADS;
++   }
++
+    uint32_t hlsq_ctrl0_base =
+-      A3XX_HLSQ_CONTROL_0_REG_FSTHREADSIZE(FOUR_QUADS) |
++      A3XX_HLSQ_CONTROL_0_REG_FSTHREADSIZE(fs_threadsize) |
+       A3XX_HLSQ_CONTROL_0_REG_FSSUPERTHREADENABLE |
+       A3XX_HLSQ_CONTROL_0_REG_CONSTMODE(constmode);
+    emit->hlsq_ctrl0_base = hlsq_ctrl0_base;
+@@ -297,7 +306,7 @@ fd3_program_emit(struct fd_ringbuffer *ring, struct fd3_emit *emit, int nr,
+                   A3XX_SP_FS_CTRL_REG0_HALFREGFOOTPRINT(fsi->max_half_reg + 1) |
+                   A3XX_SP_FS_CTRL_REG0_FULLREGFOOTPRINT(fsi->max_reg + 1) |
+                   A3XX_SP_FS_CTRL_REG0_INOUTREGOVERLAP |
+-                  A3XX_SP_FS_CTRL_REG0_THREADSIZE(FOUR_QUADS) |
++                  A3XX_SP_FS_CTRL_REG0_THREADSIZE(fs_threadsize) |
+                   A3XX_SP_FS_CTRL_REG0_SUPERTHREADMODE |
+                   COND(fp->need_pixlod, A3XX_SP_FS_CTRL_REG0_PIXLODENABLE) |
+                   A3XX_SP_FS_CTRL_REG0_LENGTH(fpbuffersz));
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index c5319557bf7..9646415626b 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -275,11 +275,21 @@ fd_init_shader_caps(struct fd_screen *screen)
+ 
+       caps->integers = is_ir3(screen);
+ 
++      static int a3xx_fp16 = -1;
++      if (unlikely(a3xx_fp16 < 0)) {
++         const char *env = getenv("QFD_A3XX_FP16");
++         a3xx_fp16 = (!env || strcmp(env, "0") != 0) ? 1 : 0;
++      }
++
+       caps->int16 =
+-      caps->fp16 =
+          (is_a5xx(screen) || is_a6xx(screen)) &&
+          (i == MESA_SHADER_COMPUTE || i == MESA_SHADER_FRAGMENT) &&
+          !FD_DBG(NOFP16);
++      caps->fp16 =
++         (((is_a5xx(screen) || is_a6xx(screen)) &&
++           (i == MESA_SHADER_COMPUTE || i == MESA_SHADER_FRAGMENT)) ||
++          (is_a3xx(screen) && a3xx_fp16 && i == MESA_SHADER_FRAGMENT)) &&
++         !FD_DBG(NOFP16);
+       caps->fp16_no_denorms = caps->fp16 && screen->gen < 8;
+       caps->glsl_16bit_load_dst = true;
+ 

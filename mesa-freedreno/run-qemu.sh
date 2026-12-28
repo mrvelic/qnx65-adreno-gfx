@@ -4,14 +4,23 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$HERE/../.." && pwd)"
-QEMU_REPO="$(cd "$ROOT/../mhi2q-qemu" && pwd)"
-QFD_OUT="$ROOT/build/qnx-freedreno"
+ROOT="$(cd "$HERE/.." && pwd)"
+if [ -n "${QFD_QEMU_REPO:-}" ]; then
+   QEMU_REPO="$(cd "$QFD_QEMU_REPO" && pwd)"
+elif [ -d "$ROOT/../mhi2q-qemu" ]; then
+   QEMU_REPO="$(cd "$ROOT/../mhi2q-qemu" && pwd)"
+elif [ -d "$ROOT/../mhi2q-emu" ]; then
+   QEMU_REPO="$(cd "$ROOT/../mhi2q-emu" && pwd)"
+else
+   echo "missing QEMU repo (set QFD_QEMU_REPO or place at $ROOT/../mhi2q-qemu or $ROOT/../mhi2q-emu)" >&2
+   exit 1
+fi
+QFD_OUT="$ROOT/build/mesa-freedreno"
 QEMU_OUT="$QEMU_REPO/out"
 BASE_RECIPE="$QEMU_OUT/boot.build"
 META="$QEMU_OUT/boot.ifs.meta"
 QEMU="$QEMU_REPO/host/qemu/build/qemu-system-arm"
-PROBE_BIN="${QFD_MESA_PROBE:-$QFD_OUT/mesa-static/qnx-freedreno-screen-probe}"
+PROBE_BIN="${QFD_MESA_PROBE:-$ROOT/dist/mesa-freedreno/qnx-freedreno-screen-probe}"
 PROBE_PHYS=0xd1000000
 TIMEOUT_SECONDS="${QFD_QEMU_TIMEOUT_SECONDS:-240}"
 RUN_STAMP=$(date +%Y%m%d-%H%M%S)
@@ -141,6 +150,7 @@ printf '%s\n' \
    >> "$QFD_QEMU_WORK/boot.build"
 
 docker run --rm --platform=linux/amd64 \
+   --user "$(id -u):$(id -g)" \
    -v "$QEMU_REPO/guest/blobs":/blobs:ro \
    -v "$QEMU_REPO/out/guest":/built:ro \
    -v "$QFD_QEMU_WORK":/work \
@@ -156,7 +166,7 @@ docker run --rm --platform=linux/amd64 \
       export PATH=$QNX_HOST/usr/bin:$PATH
       export MAKEFLAGS=-I$QNX_TARGET/usr/include
       ln -sf /opt/qnx650 /usr/qnx650 2>/dev/null || true
-      ln -sf /opt/tools/qcc/bin/qcc $QNX_HOST/usr/bin/qcc
+      ln -sf /opt/tools/qcc/bin/qcc $QNX_HOST/usr/bin/qcc 2>/dev/null || true
       mkqnx6fsimg /work/qfd-probe.bld /work/qfd-probe.img
       mkifs -r / /work/boot.build /work/qfd-boot.ifs
       dumpifs -v /work/qfd-boot.ifs >/work/qfd-boot.list

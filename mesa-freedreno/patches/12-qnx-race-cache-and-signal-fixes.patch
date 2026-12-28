@@ -1,0 +1,182 @@
+diff --git a/src/c11/impl/threads_posix.c b/src/c11/impl/threads_posix.c
+index 872d0d11dc0..db05ccea54f 100644
+--- a/src/c11/impl/threads_posix.c
++++ b/src/c11/impl/threads_posix.c
+@@ -261,6 +261,11 @@ thrd_create(thrd_t *thr, thrd_start_t func, void *arg)
+     {
+         sigset_t all_sigs, old_sigs;
+         sigfillset(&all_sigs);
++        sigdelset(&all_sigs, SIGSEGV);
++        sigdelset(&all_sigs, SIGBUS);
++        sigdelset(&all_sigs, SIGFPE);
++        sigdelset(&all_sigs, SIGILL);
++        sigdelset(&all_sigs, SIGTRAP);
+         pthread_sigmask(SIG_SETMASK, &all_sigs, &old_sigs);
+         rc = pthread_create(thr, NULL, impl_thrd_routine, pack);
+         pthread_sigmask(SIG_SETMASK, &old_sigs, NULL);
+diff --git a/src/freedreno/drm/freedreno_bo_cache.c b/src/freedreno/drm/freedreno_bo_cache.c
+index fc9e35fa52c..af668cfc43e 100644
+--- a/src/freedreno/drm/freedreno_bo_cache.c
++++ b/src/freedreno/drm/freedreno_bo_cache.c
+@@ -139,14 +139,16 @@ fd_bo_cache_cleanup(struct fd_bo_cache *cache, time_t time)
+ {
+    int i, cnt = 0;
+ 
+-   if (cache->time == time)
+-      return;
+-
+    struct list_head freelist;
+ 
+    list_inithead(&freelist);
+ 
+    simple_mtx_lock(&cache->lock);
++   if (time && cache->time == time) {
++      simple_mtx_unlock(&cache->lock);
++      return;
++   }
++   cache->time = time;
+    for (i = 0; i < cache->num_buckets; i++) {
+       struct fd_bo_bucket *bucket = &cache->cache_bucket[i];
+       struct fd_bo *bo;
+@@ -180,8 +182,6 @@ fd_bo_cache_cleanup(struct fd_bo_cache *cache, time_t time)
+       BO_CACHE_LOG(cache, "cache cleaned %u BOs", cnt);
+       dump_cache_stats(cache);
+    }
+-
+-   cache->time = time;
+ }
+ 
+ static struct fd_bo_bucket *
+@@ -282,16 +282,28 @@ fd_bo_cache_free(struct fd_bo_cache *cache, struct fd_bo *bo)
+       return -1;
+ 
+    struct fd_bo_bucket *bucket = get_bucket(cache, bo->size);
++   if (bucket && bucket->size != bo->size)
++      bucket = NULL;
+ 
+    /* see if we can be green and recycle: */
+    if (bucket) {
+-      struct timespec time;
++      time_t now_sec;
++      static unsigned free_tick = 0;
++      static time_t cached_sec = 0;
+ 
+       bo->funcs->madvise(bo, false);
+ 
+-      clock_gettime(CLOCK_MONOTONIC, &time);
++      if ((__atomic_fetch_add(&free_tick, 1, __ATOMIC_RELAXED) & 63u) == 0u ||
++          __atomic_load_n(&cached_sec, __ATOMIC_RELAXED) == 0) {
++         struct timespec time;
++         clock_gettime(CLOCK_MONOTONIC, &time);
++         now_sec = time.tv_sec;
++         __atomic_store_n(&cached_sec, now_sec, __ATOMIC_RELAXED);
++      } else {
++         now_sec = __atomic_load_n(&cached_sec, __ATOMIC_RELAXED);
++      }
+ 
+-      bo->free_time = time.tv_sec;
++      bo->free_time = now_sec;
+       VG_BO_RELEASE(bo);
+ 
+       simple_mtx_lock(&cache->lock);
+@@ -300,7 +312,7 @@ fd_bo_cache_free(struct fd_bo_cache *cache, struct fd_bo *bo)
+       simple_mtx_unlock(&cache->lock);
+ 
+       fd_alloc_log(bo, FD_ALLOC_ACTIVE, FD_ALLOC_CACHE);
+-      fd_bo_cache_cleanup(cache, time.tv_sec);
++      fd_bo_cache_cleanup(cache, now_sec);
+ 
+       return 0;
+    }
+diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+index 37c711efce7..cc3b8da1460 100644
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+@@ -242,7 +242,8 @@ fd_submit_sp_flush_execute(void *job, void *gdata, int thread_index)
+ 
+    pthread_mutex_lock(&flush_mtx);
+    assert(fd_fence_before(pipe->last_submit_fence, fd_submit->base.fence));
+-   pipe->last_submit_fence = fd_submit->base.fence;
++   __atomic_store_n(&pipe->last_submit_fence, fd_submit->base.fence,
++                    __ATOMIC_RELEASE);
+    if (flush_waiters > 0)
+       pthread_cond_broadcast(&flush_cnd);
+    pthread_mutex_unlock(&flush_mtx);
+@@ -253,8 +254,16 @@ fd_submit_sp_flush_execute(void *job, void *gdata, int thread_index)
+ static void
+ fd_submit_sp_flush_cleanup(void *job, void *gdata, int thread_index)
+ {
+-   struct fd_submit *submit = job;
+-   fd_submit_del(submit);
++   struct fd_submit *last = job;
++   struct fd_submit_sp *fd_last = to_fd_submit_sp(last);
++
++   foreach_submit_safe (submit, &fd_last->submit_list) {
++      if (submit == last)
++         break;
++      list_del(&submit->node);
++      fd_submit_del(submit);
++   }
++   fd_submit_del(last);
+ }
+ 
+ static void
+@@ -408,7 +417,7 @@ fd_pipe_sp_flush(struct fd_pipe *pipe, uint32_t fence)
+ {
+    struct fd_device *dev = pipe->dev;
+ 
+-   if (!fd_fence_before(pipe->last_submit_fence, fence))
++   if (!fd_fence_before(__atomic_load_n(&pipe->last_submit_fence, __ATOMIC_ACQUIRE), fence))
+       return;
+ 
+    MESA_TRACE_FUNC();
+diff --git a/src/gallium/auxiliary/util/u_transfer.c b/src/gallium/auxiliary/util/u_transfer.c
+index 78ae835347e..b529645fc76 100644
+--- a/src/gallium/auxiliary/util/u_transfer.c
++++ b/src/gallium/auxiliary/util/u_transfer.c
+@@ -6,6 +6,7 @@
+ 
+ #ifdef __QNXNTO__
+ #include <pthread.h>
++#include <signal.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -70,8 +71,18 @@ qnx_mt_memcpy(uint8_t *dst, const uint8_t *src, size_t size)
+ {
+    pthread_mutex_lock(&g_qnx_mt_upload.mtx);
+    if (!g_qnx_mt_upload.started && !g_qnx_mt_upload.failed) {
+-      if (pthread_create(&g_qnx_mt_upload.thread, NULL,
+-                         qnx_mt_upload_worker, NULL) == 0) {
++      sigset_t all_sigs, old_sigs;
++      sigfillset(&all_sigs);
++      sigdelset(&all_sigs, SIGSEGV);
++      sigdelset(&all_sigs, SIGBUS);
++      sigdelset(&all_sigs, SIGFPE);
++      sigdelset(&all_sigs, SIGILL);
++      sigdelset(&all_sigs, SIGTRAP);
++      pthread_sigmask(SIG_SETMASK, &all_sigs, &old_sigs);
++      int rc = pthread_create(&g_qnx_mt_upload.thread, NULL,
++                              qnx_mt_upload_worker, NULL);
++      pthread_sigmask(SIG_SETMASK, &old_sigs, NULL);
++      if (rc == 0) {
+          pthread_detach(g_qnx_mt_upload.thread);
+          g_qnx_mt_upload.started = 1;
+       } else {
+diff --git a/src/util/u_queue.c b/src/util/u_queue.c
+index 2c4425e133d..0176ce0808a 100644
+--- a/src/util/u_queue.c
++++ b/src/util/u_queue.c
+@@ -223,10 +223,10 @@ _util_queue_fence_wait_timeout(struct util_queue_fence *fence,
+    for (unsigned spins = 0; spins < 64; spins++) {
+       if (p_atomic_read(&fence->val) == 0)
+          return true;
+-      if (os_time_get_nano() >= abs_timeout)
+-         return false;
+       __asm__ __volatile__("" ::: "memory");
+    }
++   if (os_time_get_nano() >= abs_timeout)
++      return p_atomic_read(&fence->val) == 0;
+    struct timespec ts;
+    timespec_from_nsec(&ts, abs_timeout);
+    struct qnx_fence_bucket *b = qnx_fence_bucket_for(fence);

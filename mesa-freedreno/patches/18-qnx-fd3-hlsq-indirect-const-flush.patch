@@ -1,0 +1,163 @@
+diff --git a/src/freedreno/drm/freedreno_ringbuffer.h b/src/freedreno/drm/freedreno_ringbuffer.h
+index fdb92b07a34..676b093396d 100644
+--- a/src/freedreno/drm/freedreno_ringbuffer.h
++++ b/src/freedreno/drm/freedreno_ringbuffer.h
+@@ -120,6 +120,8 @@ struct fd_ringbuffer {
+    int size;
+    int32_t refcnt;
+    enum fd_ringbuffer_flags flags;
++   bool hlsq_indirect;
++   bool emitted_indirect_const;
+ };
+ 
+ /* Allocate a new long-lived state object, not associated with
+diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+index b220cb5ce8d..967b7baa11c 100644
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+@@ -889,6 +889,8 @@ fd_ringbuffer_sp_init(struct fd_ringbuffer_sp *fd_ring, uint32_t size,
+ 
+    ring->size = size;
+    ring->flags = flags;
++   ring->hlsq_indirect = false;
++   ring->emitted_indirect_const = false;
+ 
+    if (flags & _FD_RINGBUFFER_OBJECT) {
+       if (fd_ring->u.pipe->is_64bit) {
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_context.h b/src/gallium/drivers/freedreno/a3xx/fd3_context.h
+index 3ca68b5bcfc..279edb20e82 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_context.h
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_context.h
+@@ -47,6 +47,7 @@ struct fd3_ring_reg_cache {
+    bool prog_rasterflat;
+    uint32_t prog_sprite_coord_enable;
+    bool prog_sprite_coord_mode;
++   bool indirect_const_used;
+ };
+ 
+ struct fd3_context {
+@@ -102,6 +103,7 @@ fd3_get_ring_reg_cache(struct fd3_context *fd3_ctx, unsigned batch_seqno,
+       c->has_samplers[0] = false;
+       c->has_samplers[1] = false;
+       c->has_prog = false;
++      c->indirect_const_used = false;
+    }
+    return c;
+ }
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_emit.c b/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
+index b7358f76aed..2386b5ea21b 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
+@@ -34,6 +34,14 @@ static const enum adreno_state_block sb[] = {
+    [MESA_SHADER_FRAGMENT] = SB_FRAG_SHADER,
+ };
+ 
++static inline void
++fd3_hlsq_flush(struct fd_ringbuffer *ring)
++{
++   OUT_PKT3(ring, CP_EVENT_WRITE, 1);
++   OUT_RING(ring, HLSQ_FLUSH);
++   ring->hlsq_indirect = false;
++}
++
+ /* regid:          base const register
+  * prsc or dwords: buffer containing constant values
+  * sizedwords:     size of const value buffer
+@@ -45,6 +53,9 @@ fd3_emit_const_user(struct fd_ringbuffer *ring,
+ {
+    emit_const_asserts(v, regid, sizedwords);
+ 
++   if (unlikely(ring->hlsq_indirect))
++      fd3_hlsq_flush(ring);
++
+    OUT_PKT3(ring, CP_LOAD_STATE, 2 + sizedwords);
+    OUT_RING(ring, CP_LOAD_STATE_0_DST_OFF(regid / 2) |
+                      CP_LOAD_STATE_0_STATE_SRC(SS_DIRECT) |
+@@ -78,6 +89,9 @@ fd3_emit_const_bo(struct fd_ringbuffer *ring,
+                      CP_LOAD_STATE_0_STATE_BLOCK(sb[v->type]) |
+                      CP_LOAD_STATE_0_NUM_UNIT(num_unit));
+    OUT_RELOC(ring, bo, offset, CP_LOAD_STATE_1_STATE_TYPE(ST_CONSTANTS), 0);
++
++   ring->hlsq_indirect = true;
++   ring->emitted_indirect_const = true;
+ }
+ 
+ static void
+@@ -90,6 +104,9 @@ fd3_emit_const_ptrs(struct fd_ringbuffer *ring, mesa_shader_stage type,
+ 
+    assert((regid % 4) == 0);
+ 
++   if (unlikely(ring->hlsq_indirect))
++      fd3_hlsq_flush(ring);
++
+    OUT_PKT3(ring, CP_LOAD_STATE, 2 + anum);
+    OUT_RING(ring, CP_LOAD_STATE_0_DST_OFF(regid / 2) |
+                      CP_LOAD_STATE_0_STATE_SRC(SS_DIRECT) |
+@@ -184,6 +201,8 @@ emit_textures(struct fd_context *ctx, struct fd_ringbuffer *ring,
+       if (same_samplers) {
+          needs_border = rc->samplers_need_border[slot];
+       } else {
++         if (unlikely(ring->hlsq_indirect))
++            fd3_hlsq_flush(ring);
+          /* output sampler state: */
+          OUT_PKT3(ring, CP_LOAD_STATE, 2 + (2 * tex->num_samplers));
+          OUT_RING(ring, CP_LOAD_STATE_0_DST_OFF(tex_off[sb]) |
+@@ -214,6 +233,8 @@ emit_textures(struct fd_context *ctx, struct fd_ringbuffer *ring,
+    }
+ 
+    if (emit_views && tex->num_textures > 0) {
++      if (unlikely(ring->hlsq_indirect))
++         fd3_hlsq_flush(ring);
+       /* emit texture state: */
+       OUT_PKT3(ring, CP_LOAD_STATE, 2 + (4 * tex->num_textures));
+       OUT_RING(ring, CP_LOAD_STATE_0_DST_OFF(tex_off[sb]) |
+@@ -943,6 +964,7 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+     * QFD_SKIP_HLSQ_FLUSH:
+     *   0 = legacy every-draw HLSQ_FLUSH
+     *   1 = (default) skip on FD_DIRTY_CONST / driver params; keep on emitted program
++    *       and on SS_INDIRECT const loads / SS_INDIRECT -> SS_DIRECT transitions
+     *   2 = skip even on FD_DIRTY_PROG unless SS_INDIRECT was emitted
+     */
+    static int skip_hlsq_flush = -1;
+@@ -950,23 +972,37 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+       const char *env = getenv("QFD_SKIP_HLSQ_FLUSH");
+       skip_hlsq_flush = env ? atoi(env) : 1;
+    }
++   struct fd3_ring_reg_cache *rc =
++      fd3_get_ring_reg_cache(fd3_context(ctx), ctx->batch->seqno, ring,
++                             emit->binning_pass);
+    bool need_hlsq_flush;
+    if (skip_hlsq_flush == 0) {
+       need_hlsq_flush = true;
+    } else if (skip_hlsq_flush == 1) {
+-      need_hlsq_flush = emitted_prog;
++      need_hlsq_flush = emitted_prog || rc->indirect_const_used ||
++                        ring->hlsq_indirect;
+    } else {
+-      need_hlsq_flush = emit->emitted_indirect;
++      need_hlsq_flush = emit->emitted_indirect || rc->indirect_const_used ||
++                        ring->hlsq_indirect;
+    }
+    if (need_hlsq_flush) {
+-      OUT_PKT3(ring, CP_EVENT_WRITE, 1);
+-      OUT_RING(ring, HLSQ_FLUSH);
++      fd3_hlsq_flush(ring);
++      rc->indirect_const_used = false;
+    }
+ 
+    if (!emit->skip_consts) {
++      ring->emitted_indirect_const = false;
+       ir3_emit_vs_consts(vp, ring, ctx, emit->info, emit->indirect, emit->draw);
+       if (!emit->binning_pass)
+          ir3_emit_fs_consts(fp, ring, ctx);
++      if (unlikely(ring->emitted_indirect_const)) {
++         /* Flush trailing SS_INDIRECT const loads and carry over so the next
++          * SS_DIRECT draw in the batch also flushes the transition. */
++         if (ring->hlsq_indirect)
++            fd3_hlsq_flush(ring);
++         rc->indirect_const_used = true;
++         ring->emitted_indirect_const = false;
++      }
+    }
+ 
+    if (dirty & (FD_DIRTY_BLEND | FD_DIRTY_FRAMEBUFFER)) {

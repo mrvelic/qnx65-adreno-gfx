@@ -1,0 +1,440 @@
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_emit.c b/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
+index 2386b5ea21b..7f3748bb2b7 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
+@@ -429,14 +429,22 @@ fd3_emit_gmem_restore_tex(struct fd_ringbuffer *ring,
+ 
+       assert(psurf[i].first_layer == psurf[i].last_layer);
+ 
++      uint32_t pitch = fd_resource_pitch(rsc, lvl);
++      uint32_t pitchalign = 0;
++      if (rsc->layout.tile_mode) {
++         pitch *= 4;
++         pitchalign = (rsc->layout.pitchalign - 4) + 2;
++      }
++
+       OUT_RING(ring, A3XX_TEX_CONST_0_TILE_MODE(rsc->layout.tile_mode) |
+                         A3XX_TEX_CONST_0_FMT(fd3_pipe2tex(format)) |
+                         A3XX_TEX_CONST_0_TYPE(A3XX_TEX_2D) |
+                         fd3_tex_swiz(format, PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y,
+                                      PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W));
+-      OUT_RING(ring, A3XX_TEX_CONST_1_WIDTH(width) |
++      OUT_RING(ring, A3XX_TEX_CONST_1_PITCHALIGN(pitchalign) |
++                        A3XX_TEX_CONST_1_WIDTH(width) |
+                         A3XX_TEX_CONST_1_HEIGHT(height));
+-      OUT_RING(ring, A3XX_TEX_CONST_2_PITCH(fd_resource_pitch(rsc, lvl)) |
++      OUT_RING(ring, A3XX_TEX_CONST_2_PITCH(pitch) |
+                         A3XX_TEX_CONST_2_INDX(BASETABLE_SZ * i));
+       OUT_RING(ring, 0x00000000);
+    }
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c b/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c
+index 249ce29d745..142ea03bfcb 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c
+@@ -86,7 +86,7 @@ emit_mrt(struct fd_ringbuffer *ring, unsigned nr_bufs,
+ 
+          offset = fd_resource_offset(rsc, psurf->level,
+                                      psurf->first_layer);
+-         swap = rsc->layout.tile_mode ? WZYX : fd3_pipe2swap(pformat);
++         swap = fd3_pipe2swap(pformat);
+ 
+          if (bin_w) {
+             stride = bin_w << fdl_cpp_shift(&rsc->layout);
+@@ -97,6 +97,8 @@ emit_mrt(struct fd_ringbuffer *ring, unsigned nr_bufs,
+          } else {
+             stride = fd_resource_pitch(rsc, psurf->level);
+             tile_mode = rsc->layout.tile_mode;
++            if (tile_mode)
++               stride *= 4;
+          }
+       } else if (i < nr_bufs && bases) {
+          base = bases[i];
+@@ -335,6 +337,8 @@ emit_gmem2mem_surf(struct fd_batch *batch,
+    uint32_t offset =
+       fd_resource_offset(rsc, psurf->level, psurf->first_layer);
+    uint32_t pitch = fd_resource_pitch(rsc, psurf->level);
++   if (rsc->layout.tile_mode)
++      pitch *= 4;
+ 
+    assert(psurf->first_layer == psurf->last_layer);
+ 
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_resource.c b/src/gallium/drivers/freedreno/a3xx/fd3_resource.c
+index 9a3c4f0416f..5d744c4c249 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_resource.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_resource.c
+@@ -58,7 +58,7 @@ setup_slices(struct fd_resource *rsc, uint32_t alignment,
+    static int ttile_tight_h = -1;
+    if (unlikely(ttile_tight_h < 0)) {
+       const char *env = getenv("QFD_TTILE_TIGHT_H");
+-      ttile_tight_h = (env && strcmp(env, "0") != 0) ? 1 : 0;
++      ttile_tight_h = (!env || strcmp(env, "0") != 0) ? 1 : 0;
+    }
+ 
+    /* 32 pixel alignment */
+@@ -142,6 +142,9 @@ fd3_layout_resource(struct fd_resource *rsc, enum fd_layout_type type)
+ static bool
+ ok_format(enum pipe_format pfmt)
+ {
++   if (util_format_is_compressed(pfmt))
++      return false;
++
+    enum a3xx_color_fmt fmt = fd3_pipe2color(pfmt);
+ 
+    if (fmt == RB_NONE)
+@@ -162,7 +165,32 @@ ok_format(enum pipe_format pfmt)
+ unsigned
+ fd3_tile_mode(const struct pipe_resource *tmpl)
+ {
+-   if (ok_format(tmpl->format))
+-      return TILE_4X4;
+-   return LINEAR;
++   if (!ok_format(tmpl->format))
++      return LINEAR;
++
++   switch (tmpl->target) {
++   case PIPE_TEXTURE_2D:
++   case PIPE_TEXTURE_2D_ARRAY:
++   case PIPE_TEXTURE_CUBE:
++   case PIPE_TEXTURE_RECT:
++      break;
++   default:
++      return LINEAR;
++   }
++
++   if (tmpl->width0 < 8 || tmpl->height0 < 8)
++      return LINEAR;
++
++   uint32_t cpp = util_format_get_blocksize(tmpl->format);
++   if (cpp != 1u && cpp != 2u && cpp != 4u)
++      return LINEAR;
++
++   if (tmpl->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET |
++                     PIPE_BIND_SHARED | PIPE_BIND_LINEAR))
++      return LINEAR;
++
++   if ((uint64_t)align(tmpl->width0, 32u) * cpp * 32u > 0x200000u)
++      return LINEAR;
++
++   return TILE_4X4;
+ }
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_screen.c b/src/gallium/drivers/freedreno/a3xx/fd3_screen.c
+index 15d60b9f956..14aef2c04d1 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_screen.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_screen.c
+@@ -6,6 +6,9 @@
+  *    Rob Clark <robclark@freedesktop.org>
+  */
+ 
++#include <stdlib.h>
++#include <string.h>
++
+ #include "pipe/p_screen.h"
+ #include "util/format/u_format.h"
+ 
+@@ -100,7 +103,9 @@ fd3_screen_init(struct pipe_screen *pscreen)
+    ir3_screen_init(pscreen);
+ 
+    screen->layout_resource = fd3_layout_resource;
+-   if (FD_DBG(TTILE))
++   const char *ttile_env = getenv("QFD_TTILE");
++   if (FD_DBG(TTILE) ||
++       !ttile_env || ttile_env[0] == '\0' || strcmp(ttile_env, "0") != 0)
+       screen->tile_mode = fd3_tile_mode;
+ 
+    screen->primtypes = primtypes;
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_texture.c b/src/gallium/drivers/freedreno/a3xx/fd3_texture.c
+index d110302f113..78280cb428d 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_texture.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_texture.c
+@@ -168,13 +168,19 @@ fd3_sampler_view_create(struct pipe_context *pctx, struct pipe_resource *prsc,
+       miplevels = fd_sampler_last_level(cso) - lvl;
+ 
+       so->texconst0 |= A3XX_TEX_CONST_0_MIPLVLS(miplevels);
+-      so->texconst1 = A3XX_TEX_CONST_1_PITCHALIGN(rsc->layout.pitchalign - 4) |
++      uint32_t pitchalign = rsc->layout.pitchalign - 4;
++      if (rsc->layout.tile_mode)
++         pitchalign += 2;
++      so->texconst1 = A3XX_TEX_CONST_1_PITCHALIGN(pitchalign) |
+                       A3XX_TEX_CONST_1_WIDTH(u_minify(prsc->width0, lvl)) |
+                       A3XX_TEX_CONST_1_HEIGHT(u_minify(prsc->height0, lvl));
+    }
+    /* when emitted, A3XX_TEX_CONST_2_INDX() must be OR'd in: */
+    struct fdl_slice *slice = fd_resource_slice(rsc, lvl);
+-   so->texconst2 = A3XX_TEX_CONST_2_PITCH(fd_resource_pitch(rsc, lvl));
++   uint32_t pitch = fd_resource_pitch(rsc, lvl);
++   if (rsc->layout.tile_mode)
++      pitch *= 4;
++   so->texconst2 = A3XX_TEX_CONST_2_PITCH(pitch);
+    switch (prsc->target) {
+    case PIPE_TEXTURE_1D_ARRAY:
+    case PIPE_TEXTURE_2D_ARRAY:
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index 2e4714015a3..29d705b8e67 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -28,6 +28,8 @@
+ #include "freedreno_resource.h"
+ #include "freedreno_screen.h"
+ #include "freedreno_util.h"
++#include "fd3_hw.h"
++#include "a3xx/fd3_tile_neon.h"
+ 
+ #include <errno.h>
+ #include "drm-uapi/drm_fourcc.h"
+@@ -193,7 +195,9 @@ realloc_bo(struct fd_resource *rsc, uint32_t size)
+    struct fd_screen *screen = fd_screen(rsc->b.b.screen);
+    uint32_t flags =
+       ((prsc->target == PIPE_BUFFER) ? FD_BO_HINT_BUFFER : FD_BO_HINT_IMAGE) |
+-      COND(rsc->layout.tile_mode, FD_BO_NOMAP) |
++      COND(rsc->layout.tile_mode &&
++           (!is_a3xx(screen) || util_format_is_depth_or_stencil(prsc->format)),
++           FD_BO_NOMAP) |
+       COND((prsc->usage == PIPE_USAGE_STAGING) &&
+            (prsc->flags & PIPE_RESOURCE_FLAG_MAP_COHERENT),
+            FD_BO_CACHED_COHERENT) |
+@@ -728,7 +732,22 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
+    }
+ 
+    if (trans->upload_ptr) {
+-      if (trans->cp_mem_write && ctx->buffer_upload) {
++      if (trans->tiled_shadow) {
++         if (ptrans->usage & PIPE_MAP_WRITE) {
++            char *tiled = fd_bo_map(rsc->bo);
++            if (tiled) {
++               uint32_t slice_off =
++                  fd_resource_offset(rsc, ptrans->level, ptrans->box.z);
++               uint32_t dst_pitch = fd_resource_pitch(rsc, ptrans->level);
++               fd3_tile_4x4_upload(tiled + slice_off, dst_pitch,
++                                   trans->upload_ptr, ptrans->stride,
++                                   ptrans->box.x, ptrans->box.y,
++                                   ptrans->box.width, ptrans->box.height,
++                                   rsc->layout.cpp);
++               rsc->valid = true;
++            }
++         }
++      } else if (trans->cp_mem_write && ctx->buffer_upload) {
+          ctx->buffer_upload(ctx, rsc, ptrans->box.x, trans->upload_ptr,
+                             ptrans->box.width);
+       } else {
+@@ -811,6 +830,56 @@ resource_transfer_map_staging(struct pipe_context *pctx,
+    return fd_bo_map(staging_rsc->bo);
+ }
+ 
++static bool
++can_cpu_tile_transfer(struct fd_resource *rsc, const struct pipe_box *box)
++{
++   struct pipe_resource *prsc = &rsc->b.b;
++   return is_a3xx(fd_screen(prsc->screen)) &&
++          rsc->layout.tile_mode == TILE_4X4 &&
++          prsc->target != PIPE_BUFFER &&
++          prsc->nr_samples <= 1 &&
++          box->depth == 1 &&
++          !rsc->stencil &&
++          (rsc->layout.cpp == 1 || rsc->layout.cpp == 2 ||
++           rsc->layout.cpp == 4) &&
++          !util_format_is_compressed(prsc->format) &&
++          !util_format_is_depth_or_stencil(prsc->format);
++}
++
++static void *
++resource_transfer_map_tiled_cpu(struct fd_resource *rsc, unsigned level,
++                                unsigned usage, const struct pipe_box *box,
++                                struct fd_transfer *trans)
++{
++   char *tiled = fd_bo_map(rsc->bo);
++   if (!tiled)
++      return NULL;
++
++   uint32_t lin_stride = (uint32_t)box->width * rsc->layout.cpp;
++   size_t sz = (size_t)lin_stride * (size_t)box->height;
++   void *tmp = malloc(sz ? sz : 1u);
++   if (!tmp)
++      return NULL;
++
++   trans->b.b.stride = lin_stride;
++   trans->b.b.layer_stride = sz;
++   trans->upload_ptr = tmp;
++   trans->tiled_shadow = true;
++
++   if (usage & PIPE_MAP_READ) {
++      uint32_t slice_off = fd_resource_offset(rsc, level, box->z);
++      uint32_t src_pitch = fd_resource_pitch(rsc, level);
++      fd3_tile_4x4_download(tmp, lin_stride, tiled + slice_off, src_pitch,
++                            box->x, box->y, box->width, box->height,
++                            rsc->layout.cpp);
++   }
++
++   if (usage & PIPE_MAP_WRITE)
++      rsc->valid = true;
++
++   return tmp;
++}
++
+ static void *
+ resource_transfer_map_unsync(struct pipe_context *pctx,
+                              struct pipe_resource *prsc, unsigned level,
+@@ -822,6 +891,15 @@ resource_transfer_map_unsync(struct pipe_context *pctx,
+    uint32_t offset;
+    char *buf;
+ 
++   if (rsc->layout.tile_mode) {
++      if (can_cpu_tile_transfer(rsc, box)) {
++         void *tmp = resource_transfer_map_tiled_cpu(rsc, level, usage, box, trans);
++         if (tmp)
++            return tmp;
++      }
++      return resource_transfer_map_staging(pctx, prsc, level, usage, box, trans);
++   }
++
+    if ((prsc->target == PIPE_BUFFER) &&
+        !(usage & (PIPE_MAP_READ | PIPE_MAP_DIRECTLY | PIPE_MAP_PERSISTENT)) &&
+        ((usage & PIPE_MAP_DISCARD_RANGE) || !valid_range(rsc, box)) &&
+@@ -883,6 +961,35 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+     * texture.
+     */
+    if (rsc->layout.tile_mode) {
++      if (can_cpu_tile_transfer(rsc, box)) {
++         if (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) {
++            invalidate_resource(rsc, usage);
++         } else {
++            unsigned op = translate_usage(usage);
++            bool needs_flush = pending(rsc, !!(usage & PIPE_MAP_WRITE));
++            bool busy = needs_flush || resource_busy(rsc, op);
++
++            if (busy && !(usage & PIPE_MAP_READ) &&
++                (usage & PIPE_MAP_DISCARD_RANGE) &&
++                ctx->screen->reorder && is_renderable(prsc)) {
++               return resource_transfer_map_staging(pctx, prsc, level, usage,
++                                                    box, trans);
++            }
++
++            if (needs_flush)
++               flush_resource(ctx, rsc, usage);
++            if (busy) {
++               ret = fd_resource_wait(ctx, rsc, op);
++               if (ret)
++                  return NULL;
++            }
++         }
++
++         void *tmp =
++            resource_transfer_map_tiled_cpu(rsc, level, usage, box, trans);
++         if (tmp)
++            return tmp;
++      }
+       return resource_transfer_map_staging(pctx, prsc, level, usage, box, trans);
+    } else if ((usage & PIPE_MAP_READ) && !fd_bo_is_cached(rsc->bo)) {
+       perf_debug_ctx(ctx, "wc readback: prsc=%p, level=%u, usage=%x, box=%dx%d+%d,%d",
+@@ -1898,37 +2005,58 @@ fd_texture_subdata(struct pipe_context *pctx, struct pipe_resource *prsc,
+        prsc->nr_samples <= 1 && box->depth == 1 &&
+        !util_format_is_depth_or_stencil(prsc->format)) {
+       struct fd_resource *rsc = fd_resource(prsc);
+-      if (!rsc->layout.tile_mode && !rsc->stencil && rsc->bo) {
+-         bool idle = (usage & PIPE_MAP_UNSYNCHRONIZED) ||
+-                     (!pending(rsc, true) &&
+-                      !resource_busy(rsc, FD_BO_PREP_WRITE));
+-         if (idle) {
+-            char *buf = fd_bo_map(rsc->bo);
+-            if (buf) {
+-               unsigned bw = util_format_get_blockwidth(prsc->format);
+-               unsigned bh = util_format_get_blockheight(prsc->format);
+-               unsigned cpp = rsc->layout.cpp;
+-               unsigned nblocksx = DIV_ROUND_UP(box->width, bw);
+-               unsigned nblocksy = DIV_ROUND_UP(box->height, bh);
+-               unsigned row_bytes = nblocksx * cpp;
+-               unsigned dst_stride = fd_resource_pitch(rsc, level);
+-               uint32_t offset = (box->y / bh) * dst_stride +
+-                                 (box->x / bw) * cpp +
+-                                 fd_resource_offset(rsc, level, box->z);
+-               uint8_t *dst = (uint8_t *)buf + offset;
+-               const uint8_t *src = (const uint8_t *)data;
+-
+-               if (row_bytes == stride && row_bytes == dst_stride) {
+-                  memcpy(dst, src, (size_t)row_bytes * nblocksy);
+-               } else {
+-                  for (unsigned y = 0; y < nblocksy; y++) {
+-                     memcpy(dst, src, row_bytes);
+-                     dst += dst_stride;
+-                     src += stride;
++      if (!rsc->stencil && rsc->bo) {
++         bool is_tiled = (rsc->layout.tile_mode != 0);
++         bool can_tile_cpu =
++            is_tiled && is_a3xx(fd_screen(prsc->screen)) &&
++            rsc->layout.tile_mode == TILE_4X4 &&
++            (rsc->layout.cpp == 1 || rsc->layout.cpp == 2 ||
++             rsc->layout.cpp == 4) &&
++            !util_format_is_compressed(prsc->format);
++         if (!is_tiled || can_tile_cpu) {
++            bool idle = (usage & PIPE_MAP_UNSYNCHRONIZED) ||
++                        (!pending(rsc, true) &&
++                         !resource_busy(rsc, FD_BO_PREP_WRITE));
++            if (idle) {
++               char *buf = fd_bo_map(rsc->bo);
++               if (buf) {
++                  if (can_tile_cpu) {
++                     uint32_t slice_off =
++                        fd_resource_offset(rsc, level, box->z);
++                     uint32_t dst_pitch = fd_resource_pitch(rsc, level);
++                     fd3_tile_4x4_upload(buf + slice_off, dst_pitch,
++                                         data, stride,
++                                         box->x, box->y,
++                                         box->width, box->height,
++                                         rsc->layout.cpp);
++                     rsc->valid = true;
++                     return;
+                   }
++                  unsigned bw = util_format_get_blockwidth(prsc->format);
++                  unsigned bh = util_format_get_blockheight(prsc->format);
++                  unsigned cpp = rsc->layout.cpp;
++                  unsigned nblocksx = DIV_ROUND_UP(box->width, bw);
++                  unsigned nblocksy = DIV_ROUND_UP(box->height, bh);
++                  unsigned row_bytes = nblocksx * cpp;
++                  unsigned dst_stride = fd_resource_pitch(rsc, level);
++                  uint32_t offset = (box->y / bh) * dst_stride +
++                                    (box->x / bw) * cpp +
++                                    fd_resource_offset(rsc, level, box->z);
++                  uint8_t *dst = (uint8_t *)buf + offset;
++                  const uint8_t *src = (const uint8_t *)data;
++
++                  if (row_bytes == stride && row_bytes == dst_stride) {
++                     memcpy(dst, src, (size_t)row_bytes * nblocksy);
++                  } else {
++                     for (unsigned y = 0; y < nblocksy; y++) {
++                        memcpy(dst, src, row_bytes);
++                        dst += dst_stride;
++                        src += stride;
++                     }
++                  }
++                  rsc->valid = true;
++                  return;
+                }
+-               rsc->valid = true;
+-               return;
+             }
+          }
+       }
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.h b/src/gallium/drivers/freedreno/freedreno_resource.h
+index c04012abe74..57be5a6a771 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.h
++++ b/src/gallium/drivers/freedreno/freedreno_resource.h
+@@ -253,6 +253,7 @@ struct fd_transfer {
+    struct pipe_box staging_box;
+    void *upload_ptr;
+    bool cp_mem_write;
++   bool tiled_shadow;
+ };
+ 
+ static inline struct fd_transfer *
+diff --git a/src/gallium/drivers/freedreno/meson.build b/src/gallium/drivers/freedreno/meson.build
+index 0b27116368a..e4da5e1a612 100644
+--- a/src/gallium/drivers/freedreno/meson.build
++++ b/src/gallium/drivers/freedreno/meson.build
+@@ -273,6 +273,8 @@ if with_qnx_gsl
+     'a3xx/fd3_screen.h',
+     'a3xx/fd3_texture.c',
+     'a3xx/fd3_texture.h',
++    'a3xx/fd3_tile_neon.c',
++    'a3xx/fd3_tile_neon.h',
+     'a3xx/fd3_zsa.c',
+     'a3xx/fd3_zsa.h',
+     'ir3/ir3_cache.c',

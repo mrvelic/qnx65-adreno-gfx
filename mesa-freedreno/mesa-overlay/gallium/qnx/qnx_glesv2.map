@@ -1,0 +1,8 @@
+{
+  global:
+    gl*;
+    egl*;
+    qnx_egl_*;
+  local:
+    *;
+};

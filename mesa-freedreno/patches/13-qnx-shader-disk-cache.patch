@@ -1,0 +1,778 @@
+diff --git a/src/freedreno/ir3/ir3_disk_cache.c b/src/freedreno/ir3/ir3_disk_cache.c
+index ae6f029ddde..8d55722cf27 100644
+--- a/src/freedreno/ir3/ir3_disk_cache.c
++++ b/src/freedreno/ir3/ir3_disk_cache.c
+@@ -43,8 +43,12 @@ ir3_disk_cache_init(struct ir3_compiler *compiler)
+    const char *renderer = fd_dev_name(compiler->dev_id);
+    const struct build_id_note *note =
+       build_id_find_nhdr_for_addr(ir3_disk_cache_init);
++   if (!note) {
++      compiler->disk_cache = NULL;
++      return;
++   }
+    unsigned build_id_len = build_id_length(note);
+-   assert(note && build_id_len == BUILD_ID_EXPECTED_HASH_LENGTH); /* sha1 */
++   assert(build_id_len == BUILD_ID_EXPECTED_HASH_LENGTH); /* sha1 */
+ 
+    const uint8_t *id_sha1 = build_id_data(note);
+    assert(id_sha1);
+@@ -61,6 +65,8 @@ ir3_disk_cache_init(struct ir3_compiler *compiler)
+    _mesa_blake3_format(timestamp, blake3);
+ 
+    uint64_t driver_flags = ir3_shader_debug_hash_key();
++   if (compiler->nir_options.support_16bit_alu)
++      driver_flags |= (UINT64_C(1) << 63);
+    compiler->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
+ #endif
+ }
+diff --git a/src/util/build_id.c b/src/util/build_id.c
+index 78d6398c557..3d3cd123627 100644
+--- a/src/util/build_id.c
++++ b/src/util/build_id.c
+@@ -37,6 +37,18 @@
+ struct build_id_note {
+    const struct uuid_command uuid_cmd;
+ };
++#elif DETECT_OS_QNX
++#include <sys/elf.h>
++#ifndef NT_GNU_BUILD_ID
++#define NT_GNU_BUILD_ID 3
++#endif
++
++struct build_id_note {
++   Elf32_Nhdr nhdr;
++
++   char name[4]; /* Note name for build-id is "GNU\0" */
++   uint8_t build_id[0];
++};
+ #else
+ #include <link.h>
+ #ifndef NT_GNU_BUILD_ID
+@@ -93,6 +105,58 @@ build_id_find_uuid_command(void *data_)
+ 
+    return 0;
+ }
++#elif DETECT_OS_QNX
++static int
++build_id_find_qnx_elf_note(struct callback_data *data)
++{
++   const uint8_t *base = (const uint8_t *)data->dli_fbase;
++   const Elf32_Ehdr *ehdr = (const Elf32_Ehdr *)base;
++
++   if (ehdr->e_ident[0] != 0x7f || ehdr->e_ident[1] != 'E' ||
++       ehdr->e_ident[2] != 'L' || ehdr->e_ident[3] != 'F' ||
++       ehdr->e_ident[4] != ELFCLASS32 ||
++       ehdr->e_phoff == 0 || ehdr->e_phnum == 0 ||
++       ehdr->e_phentsize < sizeof(Elf32_Phdr))
++      return 0;
++
++   const Elf32_Phdr *phdrs = (const Elf32_Phdr *)(base + ehdr->e_phoff);
++   uintptr_t load_bias = (uintptr_t)base;
++   for (unsigned i = 0; i < ehdr->e_phnum; i++) {
++      if (phdrs[i].p_type == PT_LOAD) {
++         load_bias = (uintptr_t)base - (uintptr_t)phdrs[i].p_vaddr;
++         break;
++      }
++   }
++
++   for (unsigned i = 0; i < ehdr->e_phnum; i++) {
++      if (phdrs[i].p_type != PT_NOTE)
++         continue;
++
++      struct build_id_note *note =
++         (struct build_id_note *)(load_bias + phdrs[i].p_vaddr);
++      ptrdiff_t len = (ptrdiff_t)phdrs[i].p_filesz;
++
++      while (len >= (ptrdiff_t)sizeof(struct build_id_note)) {
++         if (note->nhdr.n_type == NT_GNU_BUILD_ID &&
++             note->nhdr.n_descsz != 0 &&
++             note->nhdr.n_namesz == 4 &&
++             memcmp(note->name, "GNU", 4) == 0) {
++            data->note = note;
++            return 1;
++         }
++
++         size_t offset = sizeof(Elf32_Nhdr) +
++                         ALIGN_POT(note->nhdr.n_namesz, 4) +
++                         ALIGN_POT(note->nhdr.n_descsz, 4);
++         if (offset == 0 || (ptrdiff_t)offset > len)
++            break;
++         note = (struct build_id_note *)((char *)note + offset);
++         len -= (ptrdiff_t)offset;
++      }
++   }
++
++   return 0;
++}
+ #else
+ static int
+ build_id_find_nhdr_callback(struct dl_phdr_info *info, size_t size, void *data_)
+@@ -147,7 +211,7 @@ build_id_find_nhdr_for_addr(const void *addr)
+ {
+    Dl_info info;
+ 
+-   if (!dladdr(addr, &info))
++   if (!dladdr((void *)addr, &info))
+       return NULL;
+ 
+    if (!info.dli_fbase)
+@@ -161,6 +225,9 @@ build_id_find_nhdr_for_addr(const void *addr)
+ #if DETECT_OS_APPLE
+    if (!build_id_find_uuid_command(&data))
+       return NULL;
++#elif DETECT_OS_QNX
++   if (!build_id_find_qnx_elf_note(&data))
++      return NULL;
+ #else
+    if (!dl_iterate_phdr(build_id_find_nhdr_callback, &data))
+       return NULL;
+diff --git a/src/util/build_id.h b/src/util/build_id.h
+index ec319da8c4a..bf2708da4b4 100644
+--- a/src/util/build_id.h
++++ b/src/util/build_id.h
+@@ -26,11 +26,11 @@
+ 
+ #include "detect_os.h"
+ 
+-#if defined(HAVE_DL_ITERATE_PHDR) || DETECT_OS_APPLE
++#if defined(HAVE_DL_ITERATE_PHDR) || DETECT_OS_APPLE || DETECT_OS_QNX
+ #define HAVE_BUILD_ID 1
+ #else
+ #define HAVE_BUILD_ID 0
+-#endif /* defined(HAVE_DL_ITERATE_PHDR) || DETECT_OS_APPLE */
++#endif /* defined(HAVE_DL_ITERATE_PHDR) || DETECT_OS_APPLE || DETECT_OS_QNX */
+ 
+ #ifdef __cplusplus
+ extern "C" {
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index 1f4338820dd..ac382b2a224 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -87,7 +87,14 @@ disk_cache_init_queue(struct disk_cache *cache)
+     * The queue will resize automatically when it's full, so adding new jobs
+     * doesn't stall.
+     */
+-   return util_queue_init(&cache->cache_queue, "disk$", 32, 4,
++#if DETECT_OS_QNX
++   /* Single background writer thread is enough for serialized foz_db writes
++    * on 4-core Krait and avoids spawning 4 idle threads/stacks. */
++   unsigned num_threads = 1;
++#else
++   unsigned num_threads = 4;
++#endif
++   return util_queue_init(&cache->cache_queue, "disk$", 32, num_threads,
+                           UTIL_QUEUE_INIT_RESIZE_IF_FULL |
+                           UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY |
+                           UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY, NULL);
+@@ -160,11 +167,16 @@ disk_cache_type_create(const char *gpu_name,
+ 
+    cache->max_size = max_size;
+ 
++   if (cache->type == DISK_CACHE_SINGLE_FILE)
++      cache->foz_db.max_size = cache->max_size;
++
+    if (cache->type == DISK_CACHE_DATABASE)
+       mesa_cache_db_multipart_set_size_limit(&cache->cache_db, cache->max_size);
+ 
+-   if (!disk_cache_init_queue(cache))
+-      goto fail;
++   if (!(cache->type == DISK_CACHE_SINGLE_FILE && cache->foz_db.read_only)) {
++      if (!disk_cache_init_queue(cache))
++         goto fail;
++   }
+ 
+    cache->path_init_failed = false;
+ 
+@@ -223,8 +235,16 @@ disk_cache_create(const char *gpu_name, const char *driver_id,
+    uint64_t max_size = 0;
+    const char *max_size_str;
+ 
+-   if (debug_get_bool_option("MESA_DISK_CACHE_SINGLE_FILE", false)) {
++#if DETECT_OS_QNX
++   bool single_file_default = true;
++#else
++   bool single_file_default = false;
++#endif
++   if (debug_get_bool_option("MESA_DISK_CACHE_SINGLE_FILE", single_file_default)) {
+       cache_type = DISK_CACHE_SINGLE_FILE;
++      if (!os_get_option("MESA_SHADER_CACHE_DIR") && !os_get_option("MESA_GLSL_CACHE_DIR") &&
++          disk_cache_enabled())
++         disk_cache_delete_old_cache();
+    } else if (debug_get_bool_option("MESA_DISK_CACHE_DATABASE", false)) {
+       cache_type = DISK_CACHE_DATABASE;
+       /* Since switching the default cache to <mesa_shader_cache_db>, remove the
+@@ -291,6 +311,13 @@ disk_cache_create(const char *gpu_name, const char *driver_id,
+    if (!cache)
+       return NULL;
+ 
++#if DETECT_OS_QNX
++   if (cache_type == DISK_CACHE_SINGLE_FILE && !cache->path_init_failed &&
++       !cache->foz_db.read_only) {
++      disk_cache_qnx_prune_old_sf_caches(cache->path, driver_id, gpu_name);
++   }
++#endif
++
+    /* If MESA_DISK_CACHE_SINGLE_FILE is unset and MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ
+     * is set, then enable additional Fossilize RO caches together with the RW
+     * cache.  At first we will check cache entry presence in the RO caches and
+@@ -330,9 +357,11 @@ disk_cache_destroy(struct disk_cache *cache)
+                 cache->stats.misses);
+    }
+ 
+-   if (cache && util_queue_is_initialized(&cache->cache_queue)) {
+-      util_queue_finish(&cache->cache_queue);
+-      util_queue_destroy(&cache->cache_queue);
++   if (cache) {
++      if (util_queue_is_initialized(&cache->cache_queue)) {
++         util_queue_finish(&cache->cache_queue);
++         util_queue_destroy(&cache->cache_queue);
++      }
+ 
+       if (cache->foz_ro_cache)
+          disk_cache_destroy(cache->foz_ro_cache);
+@@ -651,6 +680,15 @@ disk_cache_put_key(struct disk_cache *cache, const cache_key key)
+    entry = &cache->stored_keys[i * CACHE_KEY_SIZE];
+ 
+    memcpy(entry, key, CACHE_KEY_SIZE);
++
++#if DETECT_OS_QNX
++   /* Persist key marker into single-file foz_db so subsequent runs can skip
++    * GLSL compilation without relying on a 1.3 MiB mmapped index file. */
++   if (cache->type == DISK_CACHE_SINGLE_FILE && !cache->foz_db.read_only &&
++       !foz_has_entry(&cache->foz_db, key)) {
++      disk_cache_put(cache, key, key_chunk, sizeof(uint32_t), NULL);
++   }
++#endif
+ }
+ 
+ /* This function lets us test whether a given key was previously
+@@ -677,7 +715,18 @@ disk_cache_has_key(struct disk_cache *cache, const cache_key key)
+ 
+    entry = &cache->stored_keys[i * CACHE_KEY_SIZE];
+ 
+-   return memcmp(entry, key, CACHE_KEY_SIZE) == 0;
++   if (memcmp(entry, key, CACHE_KEY_SIZE) == 0)
++      return true;
++
++#if DETECT_OS_QNX
++   if (cache->type == DISK_CACHE_SINGLE_FILE &&
++       foz_has_entry(&cache->foz_db, key)) {
++      memcpy(entry, key, CACHE_KEY_SIZE);
++      return true;
++   }
++#endif
++
++   return false;
+ }
+ 
+ void
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 66a3f5b18a5..f6737f50587 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -245,7 +245,9 @@ choose_lru_file_matching(const char *dir_path,
+    if (dir == NULL)
+       return NULL;
+ 
++#if !DETECT_OS_QNX
+    const int dir_fd = dirfd(dir);
++#endif
+ 
+    /* First count the number of files in the directory */
+    unsigned total_file_count = 0;
+@@ -257,11 +259,20 @@ choose_lru_file_matching(const char *dir_path,
+ #else
+       struct stat st;
+ 
++#if DETECT_OS_QNX
++      char *entry_path = NULL;
++      if (asprintf(&entry_path, "%s/%s", dir_path, dir_ent->d_name) >= 0) {
++         if (lstat(entry_path, &st) == 0 && S_ISREG(st.st_mode))
++            total_file_count++;
++         free(entry_path);
++      }
++#else
+       if (fstatat(dir_fd, dir_ent->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+          if (S_ISREG(st.st_mode)) {
+             total_file_count++;
+          }
+       }
++#endif
+ #endif
+    }
+ 
+@@ -282,7 +293,17 @@ choose_lru_file_matching(const char *dir_path,
+          break;
+ 
+       struct stat sb;
++#if DETECT_OS_QNX
++      int stat_ret = -1;
++      char *entry_path = NULL;
++      if (asprintf(&entry_path, "%s/%s", dir_path, dir_ent->d_name) >= 0) {
++         stat_ret = stat(entry_path, &sb);
++         free(entry_path);
++      }
++      if (stat_ret == 0) {
++#else
+       if (fstatat(dir_fd, dir_ent->d_name, &sb, 0) == 0) {
++#endif
+          struct lru_file *entry = NULL;
+          if (!list_is_empty(lru_file_list))
+             entry = list_first_entry(lru_file_list, struct lru_file, node);
+@@ -937,6 +958,14 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+       }
+    }
+ 
++#if DETECT_OS_QNX
++   if (!path) {
++      const char *qfd_cache_dir = os_get_option("QFD_CACHE_DIR");
++      if (qfd_cache_dir && qfd_cache_dir[0] != '\0')
++         path = concatenate_and_mkdir(mem_ctx, qfd_cache_dir, cache_dir_name, mkdir);
++   }
++#endif
++
+    if (!path) {
+       const char *home = os_get_option("HOME");
+ 
+@@ -1030,6 +1059,14 @@ disk_cache_enabled()
+    }
+ #endif
+ 
++#if DETECT_OS_QNX
++   {
++      const char *qfd_sc = os_get_option("QFD_SHADER_CACHE");
++      if (qfd_sc && strcmp(qfd_sc, "0") == 0)
++         return false;
++   }
++#endif
++
+    if (debug_get_bool_option(envvar_name, disable_by_default) ||
+        /* MESA_GLSL_DISABLE_IO_OPT must disable the cache to get expected
+         * results because it only takes effect on a cache miss. */
+@@ -1095,7 +1132,7 @@ disk_cache_touch_cache_user_marker(char *path)
+       if (fd != -1) {
+          close(fd);
+       }
+-   } else if (now - attr.st_mtime > 60 * 60 * 24 /* One day */) {
++   } else if (now > attr.st_mtime && now - attr.st_mtime > 60 * 60 * 24 /* One day */) {
+       (void)utime(marker_path, NULL);
+    }
+    free(marker_path);
+@@ -1107,6 +1144,25 @@ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
+    int fd = -1;
+    bool mapped = false;
+ 
++   /* Force the index file to be the expected size. */
++   size_t size = sizeof(*cache->size) + CACHE_INDEX_MAX_KEYS * CACHE_KEY_SIZE;
++
++#if DETECT_OS_QNX
++   /* On QNX FAT32 (/fs/sda0), avoid creating/mmapping a 1.3 MiB MAP_SHARED
++    * index file for single-file Fossilize caches. Keep the direct-mapped key
++    * table in RAM and persist/check keys via foz_db (which also works RO). */
++   if (cache->type == DISK_CACHE_SINGLE_FILE) {
++      cache->index_mmap = calloc(1, size);
++      if (!cache->index_mmap)
++         return false;
++      cache->index_mmap_size = size;
++      cache->index_mmap_is_heap = true;
++      cache->size = (p_atomic_uint64_t *) cache->index_mmap;
++      cache->stored_keys = cache->index_mmap + sizeof(uint64_t);
++      return true;
++   }
++#endif
++
+    char *path = ralloc_asprintf(mem_ctx, "%s/index", cache->path);
+    if (path == NULL)
+       goto path_fail;
+@@ -1119,8 +1175,6 @@ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
+    if (fstat(fd, &sb) == -1)
+       goto path_fail;
+ 
+-   /* Force the index file to be the expected size. */
+-   size_t size = sizeof(*cache->size) + CACHE_INDEX_MAX_KEYS * CACHE_KEY_SIZE;
+    if (sb.st_size != size) {
+ #if HAVE_POSIX_FALLOCATE
+       /* posix_fallocate() ensures disk space is allocated otherwise it
+@@ -1180,6 +1234,13 @@ path_fail:
+ void
+ disk_cache_destroy_mmap(struct disk_cache *cache)
+ {
++   if (!cache->index_mmap)
++      return;
++   if (cache->index_mmap_is_heap) {
++      free(cache->index_mmap);
++      cache->index_mmap = NULL;
++      return;
++   }
+    munmap(cache->index_mmap, cache->index_mmap_size);
+ }
+ 
+@@ -1277,7 +1338,7 @@ disk_cache_delete_old_cache(void)
+    time_t now = time(NULL);
+ 
+    /* Do not delete anything if the cache has been modified in the past week */
+-   if (now - attr.st_mtime < 60 * 60 * 24 * 7)
++   if (now < attr.st_mtime || now - attr.st_mtime < 60 * 60 * 24 * 7)
+       goto finish;
+ 
+    delete_dir(dirname);
+@@ -1285,6 +1346,110 @@ disk_cache_delete_old_cache(void)
+ finish:
+    ralloc_free(ctx);
+ }
++
++#if DETECT_OS_QNX
++void
++disk_cache_qnx_prune_old_sf_caches(const char *cache_path,
++                                   const char *driver_id,
++                                   const char *gpu_name)
++{
++   if (!cache_path || !driver_id || !*driver_id || !gpu_name || !*gpu_name)
++      return;
++
++   size_t path_len = strlen(cache_path);
++   size_t drv_len = strlen(driver_id);
++   size_t gpu_len = strlen(gpu_name);
++   size_t suffix_len = 1 + drv_len + 1 + gpu_len;
++   if (path_len <= suffix_len)
++      return;
++
++   const char *suffix = cache_path + (path_len - suffix_len);
++   if (suffix[0] != '/' ||
++       memcmp(suffix + 1, driver_id, drv_len) != 0 ||
++       suffix[1 + drv_len] != '/' ||
++       memcmp(suffix + 1 + drv_len + 1, gpu_name, gpu_len) != 0)
++      return;
++
++   char *sf_root = malloc(path_len - suffix_len + 1);
++   if (!sf_root)
++      return;
++   memcpy(sf_root, cache_path, path_len - suffix_len);
++   sf_root[path_len - suffix_len] = '\0';
++
++   DIR *dir = opendir(sf_root);
++   if (!dir) {
++      free(sf_root);
++      return;
++   }
++
++   time_t now = time(NULL);
++   char *keep_path = NULL;
++   time_t keep_mtime = 0;
++
++   struct dirent *p;
++   while ((p = readdir(dir)) != NULL) {
++      if (strcmp(p->d_name, ".") == 0 || strcmp(p->d_name, "..") == 0 ||
++          strcmp(p->d_name, driver_id) == 0)
++         continue;
++
++      char *entry_path = NULL;
++      if (asprintf(&entry_path, "%s/%s", sf_root, p->d_name) < 0 || !entry_path)
++         continue;
++
++      struct stat st;
++      if (stat(entry_path, &st) != 0 || !S_ISDIR(st.st_mode)) {
++         free(entry_path);
++         continue;
++      }
++
++      /* Prefer marker or foz_cache.foz mtime for recency if present. */
++      time_t mtime = st.st_mtime;
++      bool have_probe = false;
++      char *probe_path = NULL;
++      struct stat pst;
++      if (asprintf(&probe_path, "%s/%s/marker", entry_path, gpu_name) >= 0 && probe_path) {
++         if (stat(probe_path, &pst) == 0) {
++            mtime = pst.st_mtime;
++            have_probe = true;
++         }
++         free(probe_path);
++      }
++      if (!have_probe &&
++          asprintf(&probe_path, "%s/%s/foz_cache.foz", entry_path, gpu_name) >= 0 && probe_path) {
++         if (stat(probe_path, &pst) == 0)
++            mtime = pst.st_mtime;
++         free(probe_path);
++      }
++
++      /* Delete anything untouched for >= 7 days (guard unsigned time_t when
++       * HU clock is unset in 1970 < FAT32 1980 epoch). */
++      if (now >= mtime && (now - mtime) >= 60 * 60 * 24 * 7) {
++         delete_dir(entry_path);
++         free(entry_path);
++         continue;
++      }
++
++      /* Keep at most 1 recent sibling driver_id cache (e.g. A/B staging);
++       * delete older siblings so repeated Mesa deploys don't bloat /fs/sda0. */
++      if (!keep_path) {
++         keep_path = entry_path;
++         keep_mtime = mtime;
++      } else if (mtime > keep_mtime) {
++         delete_dir(keep_path);
++         free(keep_path);
++         keep_path = entry_path;
++         keep_mtime = mtime;
++      } else {
++         delete_dir(entry_path);
++         free(entry_path);
++      }
++   }
++
++   free(keep_path);
++   closedir(dir);
++   free(sf_root);
++}
++#endif
+ #endif
+ 
+ #endif /* ENABLE_SHADER_CACHE */
+diff --git a/src/util/disk_cache_os.h b/src/util/disk_cache_os.h
+index 8950839e463..68312a9f23f 100644
+--- a/src/util/disk_cache_os.h
++++ b/src/util/disk_cache_os.h
+@@ -77,6 +77,7 @@ struct disk_cache {
+    /* A pointer to the mmapped index file within the cache directory. */
+    uint8_t *index_mmap;
+    size_t index_mmap_size;
++   bool index_mmap_is_heap;
+ 
+    /* Pointer to total size of all objects in cache (within index_mmap) */
+    p_atomic_uint64_t *size;
+@@ -186,6 +187,13 @@ disk_cache_db_load_cache_index(void *mem_ctx, struct disk_cache *cache);
+ void
+ disk_cache_delete_old_cache(void);
+ 
++#if DETECT_OS_QNX
++void
++disk_cache_qnx_prune_old_sf_caches(const char *cache_path,
++                                   const char *driver_id,
++                                   const char *gpu_name);
++#endif
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/util/fossilize_db.c b/src/util/fossilize_db.c
+index 00671e23931..028d58277fd 100644
+--- a/src/util/fossilize_db.c
++++ b/src/util/fossilize_db.c
+@@ -33,6 +33,8 @@
+ #ifdef FOZ_DB_UTIL
+ 
+ #include <assert.h>
++#include <errno.h>
++#include <fcntl.h>
+ #include <stddef.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -45,6 +47,7 @@
+ #include <sys/inotify.h>
+ #endif
+ 
++#include "util/detect_os.h"
+ #include "util/u_debug.h"
+ 
+ #include "crc32.h"
+@@ -205,6 +208,13 @@ static int lock_file_with_timeout(FILE *f, int64_t timeout)
+          break;
+       usleep(1000);
+    }
++#if DETECT_OS_QNX
++   /* QNX fs-dos.so (FAT32) and read-only mounts may not support flock().
++    * Intra-process writes are already serialized by foz_db->flock_mtx. */
++   if (err == -1 && (errno == ENOSYS || errno == EOPNOTSUPP ||
++                     errno == EINVAL || errno == EBADF))
++      return 0;
++#endif
+    return err;
+ }
+ 
+@@ -220,6 +230,9 @@ load_foz_dbs(struct foz_db *foz_db, FILE *db_idx, uint8_t file_idx,
+    /* Try not to take the lock if len >= the size of the header, but if it is smaller we take the
+     * lock to potentially initialize the files. */
+    if (len < sizeof(stream_reference_magic_and_version)) {
++      if (read_only)
++         return false;
++
+       /* Wait for 100 ms in case of contention, after that we prioritize getting the app started. */
+       int err = lock_file_with_timeout(foz_db->file[file_idx], 100000000);
+       if (err == -1)
+@@ -246,6 +259,9 @@ load_foz_dbs(struct foz_db *foz_db, FILE *db_idx, uint8_t file_idx,
+          goto fail;
+ 
+    } else {
++      if (read_only)
++         return false;
++
+       /* Appending to a fresh file. Make sure we have the magic. */
+       if (fwrite(stream_reference_magic_and_version, 1,
+                  sizeof(stream_reference_magic_and_version), foz_db->file[file_idx]) !=
+@@ -261,7 +277,8 @@ load_foz_dbs(struct foz_db *foz_db, FILE *db_idx, uint8_t file_idx,
+       fflush(db_idx);
+    }
+ 
+-   flock(fileno(foz_db->file[file_idx]), LOCK_UN);
++   if (!read_only)
++      flock(fileno(foz_db->file[file_idx]), LOCK_UN);
+ 
+    if (foz_db->updater.thrd) {
+    /* If MESA_DISK_CACHE_READ_ONLY_FOZ_DBS_DYNAMIC_LIST is enabled, access to
+@@ -278,7 +295,8 @@ load_foz_dbs(struct foz_db *foz_db, FILE *db_idx, uint8_t file_idx,
+    return true;
+ 
+ fail:
+-   flock(fileno(foz_db->file[file_idx]), LOCK_UN);
++   if (!read_only)
++      flock(fileno(foz_db->file[file_idx]), LOCK_UN);
+    return false;
+ }
+ 
+@@ -510,9 +528,15 @@ foz_prepare(struct foz_db *foz_db, char *cache_path)
+    foz_db->cache_path = cache_path;
+ 
+    /* Open the default foz dbs for read/write. If the files didn't already exist
+-    * create them.
++    * create them. On QNX, default to single-file mode and gracefully fall back
++    * to read-only mode if the volume (e.g. FAT32 /fs/sda0 after reboot) is RO.
+     */
+-   if (debug_get_bool_option("MESA_DISK_CACHE_SINGLE_FILE", false)) {
++#if DETECT_OS_QNX
++   bool single_file = debug_get_bool_option("MESA_DISK_CACHE_SINGLE_FILE", true);
++#else
++   bool single_file = debug_get_bool_option("MESA_DISK_CACHE_SINGLE_FILE", false);
++#endif
++   if (single_file) {
+       if (!create_foz_db_filenames(cache_path, "foz_cache",
+                                    &filename, &idx_filename))
+          goto fail;
+@@ -520,14 +544,38 @@ foz_prepare(struct foz_db *foz_db, char *cache_path)
+       foz_db->file[0] = fopen(filename, "a+b");
+       foz_db->db_idx = fopen(idx_filename, "a+b");
+ 
+-      free(filename);
+-      free(idx_filename);
+-
+-      if (foz_db->file[0] == NULL || foz_db->db_idx == NULL)
+-         goto fail;
+-
+-      if (!load_foz_dbs(foz_db, foz_db->db_idx, 0, false))
+-         goto fail;
++      if (foz_db->file[0] == NULL || foz_db->db_idx == NULL) {
++         if (foz_db->file[0]) {
++            fclose(foz_db->file[0]);
++            foz_db->file[0] = NULL;
++         }
++         if (foz_db->db_idx) {
++            fclose(foz_db->db_idx);
++            foz_db->db_idx = NULL;
++         }
++
++         /* Read-only fallback: still serve hits from an existing cache on RO media. */
++         FILE *ro_file = fopen(filename, "rb");
++         FILE *ro_idx = fopen(idx_filename, "rb");
++         free(filename);
++         free(idx_filename);
++         if (!check_files_opened_successfully(ro_file, ro_idx))
++            goto fail;
++
++         foz_db->file[0] = ro_file;
++         foz_db->read_only = true;
++         if (!load_foz_dbs(foz_db, ro_idx, 0, true)) {
++            fclose(ro_idx);
++            goto fail;
++         }
++         fclose(ro_idx);
++      } else {
++         free(filename);
++         free(idx_filename);
++
++         if (!load_foz_dbs(foz_db, foz_db->db_idx, 0, false))
++            goto fail;
++      }
+    }
+ 
+    const char *foz_dbs_ro = os_get_option("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS");
+@@ -581,6 +629,23 @@ foz_destroy(struct foz_db *foz_db)
+    memset(foz_db, 0, sizeof(*foz_db));
+ }
+ 
++bool
++foz_has_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit)
++{
++   if (!foz_db->alive)
++      return false;
++
++   uint64_t hash = truncate_hash_to_64bits(cache_key_160bit);
++
++   simple_mtx_lock(&foz_db->mtx);
++   struct foz_db_entry *entry =
++      _mesa_hash_table_u64_search(foz_db->index_db, hash);
++   bool found = entry && (memcmp(cache_key_160bit, entry->key, 20) == 0);
++   simple_mtx_unlock(&foz_db->mtx);
++
++   return found;
++}
++
+ /* Here we lookup a cache entry in the index hash table. If an entry is found
+  * we use the retrieved offset to read the cache entry from disk.
+  */
+@@ -660,7 +725,7 @@ foz_write_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
+ {
+    uint64_t hash = truncate_hash_to_64bits(cache_key_160bit);
+ 
+-   if (!foz_db->alive || !foz_db->file[0])
++   if (!foz_db->alive || !foz_db->file[0] || foz_db->read_only || !foz_db->db_idx)
+       return false;
+ 
+    /* The flock is per-fd, not per thread, we do it outside of the main mutex to avoid having to
+@@ -696,6 +761,13 @@ foz_write_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
+ 
+    fseek(foz_db->file[0], 0, SEEK_END);
+ 
++   if (foz_db->max_size > 0) {
++      long cur_size = ftell(foz_db->file[0]);
++      if (cur_size < 0 ||
++          (uint64_t)cur_size + blob_size + sizeof(header) + FOSSILIZE_BLOB_HASH_LENGTH > foz_db->max_size)
++         goto fail;
++   }
++
+    /* Write hash header to db */
+    char hash_str[BLAKE3_HEX_LEN];
+    _mesa_blake3_format(hash_str, cache_key_160bit);
+@@ -773,6 +845,12 @@ foz_destroy(struct foz_db *foz_db)
+ {
+ }
+ 
++bool
++foz_has_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit)
++{
++   return false;
++}
++
+ void *
+ foz_read_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
+                size_t *size)
+diff --git a/src/util/fossilize_db.h b/src/util/fossilize_db.h
+index d0674201c8c..5a43f9890cc 100644
+--- a/src/util/fossilize_db.h
++++ b/src/util/fossilize_db.h
+@@ -92,6 +92,8 @@ struct foz_db {
+    void *mem_ctx;
+    struct hash_table_u64 *index_db;  /* Hash table of all foz db entries */
+    bool alive;
++   bool read_only;
++   uint64_t max_size;
+    const char *cache_path;
+    struct foz_dbs_list_updater updater;
+ };
+@@ -102,6 +104,9 @@ foz_prepare(struct foz_db *foz_db, char *cache_path);
+ void
+ foz_destroy(struct foz_db *foz_db);
+ 
++bool
++foz_has_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit);
++
+ void *
+ foz_read_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
+                size_t *size);

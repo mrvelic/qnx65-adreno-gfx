@@ -1,7 +1,7 @@
 #ifndef MESA_QNX_COMPAT_H
 #define MESA_QNX_COMPAT_H
 
-#if defined(__QNXNTO__) || defined(__QNX__)
+#if (defined(__QNXNTO__) || defined(__QNX__)) && !defined(__ASSEMBLER__)
 
 #include <stdarg.h>
 #include <stddef.h>
@@ -24,6 +24,7 @@ int mkstemps(char *template_name, int suffix_length);
 size_t strnlen(const char *string, size_t max_length);
 char *strndup(const char *string, size_t max_length);
 ssize_t getline(char **line, size_t *capacity, FILE *stream);
+void *qfd_fast_memcpy(void *dst, const void *src, size_t n);
 
 #ifdef __cplusplus
 }

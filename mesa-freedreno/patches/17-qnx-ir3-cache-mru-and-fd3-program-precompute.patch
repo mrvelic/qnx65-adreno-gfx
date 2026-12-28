@@ -1,0 +1,554 @@
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_emit.c b/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
+index c0c2acb7d1e..b7358f76aed 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
+@@ -786,28 +786,9 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+ 
+    if (dirty & (FD_DIRTY_RASTERIZER | FD_DIRTY_PROG)) {
+       uint32_t val =
+-         fd3_rasterizer_stateobj(ctx->rasterizer)->gras_cl_clip_cntl;
++         fd3_rasterizer_stateobj(ctx->rasterizer)->gras_cl_clip_cntl |
++         emit->prog->gras_cl_clip_cntl_fp;
+       uint8_t planes = ctx->rasterizer->clip_plane_enable;
+-      val |= CONDREG(
+-         ir3_find_sysval_regid(fp, SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL),
+-         A3XX_GRAS_CL_CLIP_CNTL_IJ_PERSP_CENTER);
+-      val |= CONDREG(
+-         ir3_find_sysval_regid(fp, SYSTEM_VALUE_BARYCENTRIC_LINEAR_PIXEL),
+-         A3XX_GRAS_CL_CLIP_CNTL_IJ_NON_PERSP_CENTER);
+-      val |= CONDREG(
+-         ir3_find_sysval_regid(fp, SYSTEM_VALUE_BARYCENTRIC_PERSP_CENTROID),
+-         A3XX_GRAS_CL_CLIP_CNTL_IJ_PERSP_CENTROID);
+-      val |= CONDREG(
+-         ir3_find_sysval_regid(fp, SYSTEM_VALUE_BARYCENTRIC_LINEAR_CENTROID),
+-         A3XX_GRAS_CL_CLIP_CNTL_IJ_NON_PERSP_CENTROID);
+-      /* docs say enable at least one of IJ_PERSP_CENTER/CENTROID when fragcoord
+-       * is used */
+-      val |= CONDREG(ir3_find_sysval_regid(fp, SYSTEM_VALUE_FRAG_COORD),
+-                     A3XX_GRAS_CL_CLIP_CNTL_IJ_PERSP_CENTER);
+-      val |= COND(fp->writes_pos, A3XX_GRAS_CL_CLIP_CNTL_ZCLIP_DISABLE);
+-      val |=
+-         COND(fp->fragcoord_compmask != 0,
+-              A3XX_GRAS_CL_CLIP_CNTL_ZCOORD | A3XX_GRAS_CL_CLIP_CNTL_WCOORD);
+       if (!emit->key.key.ucp_enables)
+          val |= A3XX_GRAS_CL_CLIP_CNTL_NUM_USER_CLIP_PLANES(
+             MIN2(util_bitcount(planes), 6));
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_program.c b/src/gallium/drivers/freedreno/a3xx/fd3_program.c
+index edaa2dbe4ab..3b07ccd07ba 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_program.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_program.c
+@@ -78,13 +78,14 @@ void
+ fd3_program_emit(struct fd_ringbuffer *ring, struct fd3_emit *emit, int nr,
+                  struct pipe_surface *bufs)
+ {
++   const struct fd3_program_state *prog = emit->prog;
++   const struct fd3_program_pass_cache *pc = &prog->pass[emit->binning_pass ? 1 : 0];
+    const struct ir3_shader_variant *vp, *fp;
+    const struct ir3_info *vsi, *fsi;
+    enum a3xx_instrbuffermode fpbuffer, vpbuffer;
+    uint32_t fpbuffersz, vpbuffersz, fsoff;
+    uint32_t pos_regid, posz_regid, psize_regid;
+-   uint32_t ij_regid[4], face_regid, coord_regid, zwcoord_regid;
+-   uint32_t color_regid[4] = {0};
++   uint32_t color_regid[4];
+    int constmode;
+    int i, j;
+ 
+@@ -96,74 +97,25 @@ fd3_program_emit(struct fd_ringbuffer *ring, struct fd3_emit *emit, int nr,
+    vsi = &vp->info;
+    fsi = &fp->info;
+ 
+-   fpbuffer = BUFFER;
+-   vpbuffer = BUFFER;
+-   fpbuffersz = fp->instrlen;
+-   vpbuffersz = vp->instrlen;
+-
+-   /*
+-    * Decide whether to use BUFFER or CACHE mode for VS and FS.  It
+-    * appears like 256 is the hard limit, but when the combined size
+-    * exceeds 128 then blob will try to keep FS in BUFFER mode and
+-    * switch to CACHE for VS until VS is too large.  The blob seems
+-    * to switch FS out of BUFFER mode at slightly under 128.  But
+-    * a bit fuzzy on the decision tree, so use slightly conservative
+-    * limits.
+-    *
+-    * TODO check if these thresholds for BUFFER vs CACHE mode are the
+-    *      same for all a3xx or whether we need to consider the gpuid
+-    */
+-
+-   if ((fpbuffersz + vpbuffersz) > 128) {
+-      if (fpbuffersz < 112) {
+-         /* FP:BUFFER   VP:CACHE  */
+-         vpbuffer = CACHE;
+-         vpbuffersz = 256 - fpbuffersz;
+-      } else if (vpbuffersz < 112) {
+-         /* FP:CACHE    VP:BUFFER */
+-         fpbuffer = CACHE;
+-         fpbuffersz = 256 - vpbuffersz;
+-      } else {
+-         /* FP:CACHE    VP:CACHE  */
+-         vpbuffer = fpbuffer = CACHE;
+-         vpbuffersz = fpbuffersz = 192;
+-      }
+-   }
+-
+-   if (fpbuffer == BUFFER) {
+-      fsoff = 128 - fpbuffersz;
+-   } else {
+-      fsoff = 256 - fpbuffersz;
+-   }
+-
+-   /* seems like vs->constlen + fs->constlen > 256, then CONSTMODE=1 */
+-   constmode = ((vp->constlen + fp->constlen) > 256) ? 1 : 0;
+-
+-   pos_regid = ir3_find_output_regid(vp, VARYING_SLOT_POS);
+-   posz_regid = ir3_find_output_regid(fp, FRAG_RESULT_DEPTH);
+-   psize_regid = ir3_find_output_regid(vp, VARYING_SLOT_PSIZ);
+-   if (fp->color0_mrt) {
+-      color_regid[0] = color_regid[1] = color_regid[2] = color_regid[3] =
+-         ir3_find_output_regid(fp, FRAG_RESULT_COLOR);
+-   } else {
+-      color_regid[0] = ir3_find_output_regid(fp, FRAG_RESULT_DATA0);
+-      color_regid[1] = ir3_find_output_regid(fp, FRAG_RESULT_DATA1);
+-      color_regid[2] = ir3_find_output_regid(fp, FRAG_RESULT_DATA2);
+-      color_regid[3] = ir3_find_output_regid(fp, FRAG_RESULT_DATA3);
+-   }
+-
+-   face_regid = ir3_find_sysval_regid(fp, SYSTEM_VALUE_FRONT_FACE);
+-   coord_regid = ir3_find_sysval_regid(fp, SYSTEM_VALUE_FRAG_COORD);
+-   zwcoord_regid =
+-      (coord_regid == regid(63, 0)) ? regid(63, 0) : (coord_regid + 2);
+-   ij_regid[0] =
+-      ir3_find_sysval_regid(fp, SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL);
+-   ij_regid[1] =
+-      ir3_find_sysval_regid(fp, SYSTEM_VALUE_BARYCENTRIC_LINEAR_PIXEL);
+-   ij_regid[2] =
+-      ir3_find_sysval_regid(fp, SYSTEM_VALUE_BARYCENTRIC_PERSP_CENTROID);
+-   ij_regid[3] =
+-      ir3_find_sysval_regid(fp, SYSTEM_VALUE_BARYCENTRIC_LINEAR_CENTROID);
++   fpbuffer = (enum a3xx_instrbuffermode)pc->fpbuffer;
++   vpbuffer = (enum a3xx_instrbuffermode)pc->vpbuffer;
++   fpbuffersz = pc->fpbuffersz;
++   vpbuffersz = pc->vpbuffersz;
++   fsoff = pc->fsoff;
++   constmode = pc->constmode;
++
++   pos_regid = pc->pos_regid;
++   posz_regid = prog->posz_regid;
++   psize_regid = pc->psize_regid;
++   color_regid[0] = prog->color_regid[0];
++   color_regid[1] = prog->color_regid[1];
++   color_regid[2] = prog->color_regid[2];
++   color_regid[3] = prog->color_regid[3];
++
++   const uint32_t face_regid = prog->face_regid;
++   const uint32_t coord_regid = prog->coord_regid;
++   const uint32_t zwcoord_regid = prog->zwcoord_regid;
++   const uint32_t *ij_regid = prog->ij_regid;
+ 
+    /* adjust regids for alpha output formats. there is no alpha render
+     * format, so it's just treated like red
+@@ -245,36 +197,14 @@ fd3_program_emit(struct fd_ringbuffer *ring, struct fd3_emit *emit, int nr,
+                      A3XX_SP_VS_PARAM_REG_PSIZEREGID(psize_regid) |
+                      A3XX_SP_VS_PARAM_REG_TOTALVSOUTVAR(fp->varying_in));
+ 
+-   struct ir3_shader_linkage l = {0};
+-   ir3_link_shaders(&l, vp, fp, false);
+-
+-   for (i = 0, j = 0; (i < 16) && (j < l.cnt); i++) {
+-      uint32_t reg = 0;
+-
++   for (i = 0; i < (int)pc->vs_out_cnt; i++) {
+       OUT_PKT0(ring, REG_A3XX_SP_VS_OUT_REG(i), 1);
+-
+-      reg |= A3XX_SP_VS_OUT_REG_A_REGID(l.var[j].regid);
+-      reg |= A3XX_SP_VS_OUT_REG_A_COMPMASK(l.var[j].compmask);
+-      j++;
+-
+-      reg |= A3XX_SP_VS_OUT_REG_B_REGID(l.var[j].regid);
+-      reg |= A3XX_SP_VS_OUT_REG_B_COMPMASK(l.var[j].compmask);
+-      j++;
+-
+-      OUT_RING(ring, reg);
++      OUT_RING(ring, pc->vs_out_reg[i]);
+    }
+ 
+-   for (i = 0, j = 0; (i < 8) && (j < l.cnt); i++) {
+-      uint32_t reg = 0;
+-
++   for (i = 0; i < (int)pc->vs_vpc_dst_cnt; i++) {
+       OUT_PKT0(ring, REG_A3XX_SP_VS_VPC_DST_REG(i), 1);
+-
+-      reg |= A3XX_SP_VS_VPC_DST_REG_OUTLOC0(l.var[j++].loc + 8);
+-      reg |= A3XX_SP_VS_VPC_DST_REG_OUTLOC1(l.var[j++].loc + 8);
+-      reg |= A3XX_SP_VS_VPC_DST_REG_OUTLOC2(l.var[j++].loc + 8);
+-      reg |= A3XX_SP_VS_VPC_DST_REG_OUTLOC3(l.var[j++].loc + 8);
+-
+-      OUT_RING(ring, reg);
++      OUT_RING(ring, pc->vs_vpc_dst_reg[i]);
+    }
+ 
+    OUT_PKT0(ring, REG_A3XX_SP_VS_OBJ_OFFSET_REG, 2);
+@@ -350,59 +280,60 @@ fd3_program_emit(struct fd_ringbuffer *ring, struct fd3_emit *emit, int nr,
+    } else {
+       uint32_t vinterp[4], flatshade[2], vpsrepl[4];
+ 
+-      memset(vinterp, 0, sizeof(vinterp));
+-      memset(flatshade, 0, sizeof(flatshade));
+-      memset(vpsrepl, 0, sizeof(vpsrepl));
+-
+-      /* figure out VARYING_INTERP / FLAT_SHAD register values: */
+-      for (j = -1; (j = ir3_next_varying(fp, j)) < (int)fp->inputs_count;) {
+-         /* NOTE: varyings are packed, so if compmask is 0xb
+-          * then first, third, and fourth component occupy
+-          * three consecutive varying slots:
+-          */
+-         unsigned compmask = fp->inputs[j].compmask;
+-
+-         uint32_t inloc = fp->inputs[j].inloc;
+-
+-         if (fp->inputs[j].flat ||
+-             (fp->inputs[j].rasterflat && emit->rasterflat)) {
+-            uint32_t loc = inloc;
+-
+-            for (i = 0; i < 4; i++) {
+-               if (compmask & (1 << i)) {
+-                  vinterp[loc / 16] |= FLAT << ((loc % 16) * 2);
+-                  flatshade[loc / 32] |= 1 << (loc % 32);
+-                  loc++;
++      if (likely(!emit->sprite_coord_enable &&
++                 (!emit->rasterflat || !prog->has_rasterflat))) {
++         vinterp[0] = prog->vinterp_base[0];
++         vinterp[1] = prog->vinterp_base[1];
++         vinterp[2] = prog->vinterp_base[2];
++         vinterp[3] = prog->vinterp_base[3];
++         flatshade[0] = prog->flatshade_base[0];
++         flatshade[1] = prog->flatshade_base[1];
++         vpsrepl[0] = vpsrepl[1] = vpsrepl[2] = vpsrepl[3] = 0;
++      } else {
++         vinterp[0] = prog->vinterp_base[0];
++         vinterp[1] = prog->vinterp_base[1];
++         vinterp[2] = prog->vinterp_base[2];
++         vinterp[3] = prog->vinterp_base[3];
++         flatshade[0] = prog->flatshade_base[0];
++         flatshade[1] = prog->flatshade_base[1];
++         vpsrepl[0] = vpsrepl[1] = vpsrepl[2] = vpsrepl[3] = 0;
++
++         /* figure out dynamic rasterflat / point-sprite overrides: */
++         for (j = -1; (j = ir3_next_varying(fp, j)) < (int)fp->inputs_count;) {
++            unsigned compmask = fp->inputs[j].compmask;
++            uint32_t inloc = fp->inputs[j].inloc;
++
++            if (!fp->inputs[j].flat && fp->inputs[j].rasterflat && emit->rasterflat) {
++               uint32_t loc = inloc;
++               for (i = 0; i < 4; i++) {
++                  if (compmask & (1 << i)) {
++                     vinterp[loc / 16] |= FLAT << ((loc % 16) * 2);
++                     flatshade[loc / 32] |= 1 << (loc % 32);
++                     loc++;
++                  }
+                }
+             }
+-         }
+ 
+-         bool coord_mode = emit->sprite_coord_mode;
+-         if (ir3_point_sprite(fp, j, emit->sprite_coord_enable, &coord_mode)) {
+-            /* mask is two 2-bit fields, where:
+-             *   '01' -> S
+-             *   '10' -> T
+-             *   '11' -> 1 - T  (flip mode)
+-             */
+-            unsigned mask = coord_mode ? 0b1101 : 0b1001;
+-            uint32_t loc = inloc;
+-            if (compmask & 0x1) {
+-               vpsrepl[loc / 16] |= ((mask >> 0) & 0x3) << ((loc % 16) * 2);
+-               loc++;
+-            }
+-            if (compmask & 0x2) {
+-               vpsrepl[loc / 16] |= ((mask >> 2) & 0x3) << ((loc % 16) * 2);
+-               loc++;
+-            }
+-            if (compmask & 0x4) {
+-               /* .z <- 0.0f */
+-               vinterp[loc / 16] |= 0b10 << ((loc % 16) * 2);
+-               loc++;
+-            }
+-            if (compmask & 0x8) {
+-               /* .w <- 1.0f */
+-               vinterp[loc / 16] |= 0b11 << ((loc % 16) * 2);
+-               loc++;
++            bool coord_mode = emit->sprite_coord_mode;
++            if (ir3_point_sprite(fp, j, emit->sprite_coord_enable, &coord_mode)) {
++               unsigned mask = coord_mode ? 0b1101 : 0b1001;
++               uint32_t loc = inloc;
++               if (compmask & 0x1) {
++                  vpsrepl[loc / 16] |= ((mask >> 0) & 0x3) << ((loc % 16) * 2);
++                  loc++;
++               }
++               if (compmask & 0x2) {
++                  vpsrepl[loc / 16] |= ((mask >> 2) & 0x3) << ((loc % 16) * 2);
++                  loc++;
++               }
++               if (compmask & 0x4) {
++                  vinterp[loc / 16] |= 0b10 << ((loc % 16) * 2);
++                  loc++;
++               }
++               if (compmask & 0x8) {
++                  vinterp[loc / 16] |= 0b11 << ((loc % 16) * 2);
++                  loc++;
++               }
+             }
+          }
+       }
+@@ -441,6 +372,68 @@ fd3_program_emit(struct fd_ringbuffer *ring, struct fd3_emit *emit, int nr,
+    }
+ }
+ 
++static void
++fd3_program_precompute_pass(struct fd3_program_pass_cache *pc,
++                            const struct ir3_shader_variant *vp,
++                            const struct ir3_shader_variant *fp)
++{
++   enum a3xx_instrbuffermode fpbuffer = BUFFER;
++   enum a3xx_instrbuffermode vpbuffer = BUFFER;
++   uint32_t fpbuffersz = fp->instrlen;
++   uint32_t vpbuffersz = vp->instrlen;
++
++   if ((fpbuffersz + vpbuffersz) > 128) {
++      if (fpbuffersz < 112) {
++         vpbuffer = CACHE;
++         vpbuffersz = 256 - fpbuffersz;
++      } else if (vpbuffersz < 112) {
++         fpbuffer = CACHE;
++         fpbuffersz = 256 - vpbuffersz;
++      } else {
++         vpbuffer = fpbuffer = CACHE;
++         vpbuffersz = fpbuffersz = 192;
++      }
++   }
++
++   pc->fpbuffer = (uint8_t)fpbuffer;
++   pc->vpbuffer = (uint8_t)vpbuffer;
++   pc->fpbuffersz = (uint16_t)fpbuffersz;
++   pc->vpbuffersz = (uint16_t)vpbuffersz;
++   pc->fsoff = (uint16_t)((fpbuffer == BUFFER) ? (128 - fpbuffersz) : (256 - fpbuffersz));
++   pc->constmode = ((vp->constlen + fp->constlen) > 256) ? 1 : 0;
++   pc->pos_regid = ir3_find_output_regid(vp, VARYING_SLOT_POS);
++   pc->psize_regid = ir3_find_output_regid(vp, VARYING_SLOT_PSIZ);
++
++   struct ir3_shader_linkage l = {0};
++   ir3_link_shaders(&l, vp, fp, false);
++
++   uint8_t out_cnt = 0;
++   for (int i = 0, j = 0; (i < 16) && (j < l.cnt); i++) {
++      uint32_t reg = 0;
++      reg |= A3XX_SP_VS_OUT_REG_A_REGID(l.var[j].regid);
++      reg |= A3XX_SP_VS_OUT_REG_A_COMPMASK(l.var[j].compmask);
++      j++;
++      reg |= A3XX_SP_VS_OUT_REG_B_REGID(l.var[j].regid);
++      reg |= A3XX_SP_VS_OUT_REG_B_COMPMASK(l.var[j].compmask);
++      j++;
++      pc->vs_out_reg[i] = reg;
++      out_cnt++;
++   }
++   pc->vs_out_cnt = out_cnt;
++
++   uint8_t dst_cnt = 0;
++   for (int i = 0, j = 0; (i < 8) && (j < l.cnt); i++) {
++      uint32_t reg = 0;
++      reg |= A3XX_SP_VS_VPC_DST_REG_OUTLOC0(l.var[j++].loc + 8);
++      reg |= A3XX_SP_VS_VPC_DST_REG_OUTLOC1(l.var[j++].loc + 8);
++      reg |= A3XX_SP_VS_VPC_DST_REG_OUTLOC2(l.var[j++].loc + 8);
++      reg |= A3XX_SP_VS_VPC_DST_REG_OUTLOC3(l.var[j++].loc + 8);
++      pc->vs_vpc_dst_reg[i] = reg;
++      dst_cnt++;
++   }
++   pc->vs_vpc_dst_cnt = dst_cnt;
++}
++
+ static struct ir3_program_state *
+ fd3_program_create(void *data, const struct ir3_shader_variant *bs,
+                    const struct ir3_shader_variant *vs, 
+@@ -459,6 +452,61 @@ fd3_program_create(void *data, const struct ir3_shader_variant *bs,
+    state->vs = vs;
+    state->fs = fs;
+ 
++   state->posz_regid = ir3_find_output_regid(fs, FRAG_RESULT_DEPTH);
++   if (fs->color0_mrt) {
++      state->color_regid[0] = state->color_regid[1] =
++         state->color_regid[2] = state->color_regid[3] =
++            ir3_find_output_regid(fs, FRAG_RESULT_COLOR);
++   } else {
++      state->color_regid[0] = ir3_find_output_regid(fs, FRAG_RESULT_DATA0);
++      state->color_regid[1] = ir3_find_output_regid(fs, FRAG_RESULT_DATA1);
++      state->color_regid[2] = ir3_find_output_regid(fs, FRAG_RESULT_DATA2);
++      state->color_regid[3] = ir3_find_output_regid(fs, FRAG_RESULT_DATA3);
++   }
++
++   state->face_regid = ir3_find_sysval_regid(fs, SYSTEM_VALUE_FRONT_FACE);
++   state->coord_regid = ir3_find_sysval_regid(fs, SYSTEM_VALUE_FRAG_COORD);
++   state->zwcoord_regid =
++      (state->coord_regid == regid(63, 0)) ? regid(63, 0) : (state->coord_regid + 2);
++   state->ij_regid[0] =
++      ir3_find_sysval_regid(fs, SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL);
++   state->ij_regid[1] =
++      ir3_find_sysval_regid(fs, SYSTEM_VALUE_BARYCENTRIC_LINEAR_PIXEL);
++   state->ij_regid[2] =
++      ir3_find_sysval_regid(fs, SYSTEM_VALUE_BARYCENTRIC_PERSP_CENTROID);
++   state->ij_regid[3] =
++      ir3_find_sysval_regid(fs, SYSTEM_VALUE_BARYCENTRIC_LINEAR_CENTROID);
++
++   uint32_t clip_fp = 0;
++   clip_fp |= CONDREG(state->ij_regid[0], A3XX_GRAS_CL_CLIP_CNTL_IJ_PERSP_CENTER);
++   clip_fp |= CONDREG(state->ij_regid[1], A3XX_GRAS_CL_CLIP_CNTL_IJ_NON_PERSP_CENTER);
++   clip_fp |= CONDREG(state->ij_regid[2], A3XX_GRAS_CL_CLIP_CNTL_IJ_PERSP_CENTROID);
++   clip_fp |= CONDREG(state->ij_regid[3], A3XX_GRAS_CL_CLIP_CNTL_IJ_NON_PERSP_CENTROID);
++   clip_fp |= CONDREG(state->coord_regid, A3XX_GRAS_CL_CLIP_CNTL_IJ_PERSP_CENTER);
++   clip_fp |= COND(fs->writes_pos, A3XX_GRAS_CL_CLIP_CNTL_ZCLIP_DISABLE);
++   clip_fp |= COND(fs->fragcoord_compmask != 0,
++                   A3XX_GRAS_CL_CLIP_CNTL_ZCOORD | A3XX_GRAS_CL_CLIP_CNTL_WCOORD);
++   state->gras_cl_clip_cntl_fp = clip_fp;
++
++   for (int j = -1; (j = ir3_next_varying(fs, j)) < (int)fs->inputs_count;) {
++      if (fs->inputs[j].rasterflat)
++         state->has_rasterflat = true;
++      if (fs->inputs[j].flat) {
++         unsigned compmask = fs->inputs[j].compmask;
++         uint32_t loc = fs->inputs[j].inloc;
++         for (int i = 0; i < 4; i++) {
++            if (compmask & (1 << i)) {
++               state->vinterp_base[loc / 16] |= FLAT << ((loc % 16) * 2);
++               state->flatshade_base[loc / 32] |= 1u << (loc % 32);
++               loc++;
++            }
++         }
++      }
++   }
++
++   fd3_program_precompute_pass(&state->pass[0], vs, fs);
++   fd3_program_precompute_pass(&state->pass[1], bs, fs);
++
+    return &state->base;
+ }
+ 
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_program.h b/src/gallium/drivers/freedreno/a3xx/fd3_program.h
+index 8a072df8022..8b6aaf55e21 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_program.h
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_program.h
+@@ -17,11 +17,41 @@
+ 
+ struct fd3_emit;
+ 
++struct fd3_program_pass_cache {
++   uint32_t pos_regid;
++   uint32_t psize_regid;
++   uint32_t vs_out_reg[16];
++   uint32_t vs_vpc_dst_reg[8];
++   uint8_t vs_out_cnt;
++   uint8_t vs_vpc_dst_cnt;
++   uint8_t vpbuffer;
++   uint8_t fpbuffer;
++   uint16_t vpbuffersz;
++   uint16_t fpbuffersz;
++   uint16_t fsoff;
++   uint8_t constmode;
++};
++
+ struct fd3_program_state {
+    struct ir3_program_state base;
+    const struct ir3_shader_variant *bs; /* VS for when emit->binning */
+    const struct ir3_shader_variant *vs;
+    const struct ir3_shader_variant *fs; /* FS for when !emit->binning */
++
++   /* Precomputed invariant regids, varying linkage, and clip/interp masks
++    * initialized once in fd3_program_create() to eliminate per-draw linear
++    * scans and ir3_link_shaders() in fd3_program_emit() / fd3_emit_state(). */
++   uint32_t posz_regid;
++   uint32_t color_regid[4];
++   uint32_t face_regid;
++   uint32_t coord_regid;
++   uint32_t zwcoord_regid;
++   uint32_t ij_regid[4];
++   uint32_t gras_cl_clip_cntl_fp;
++   uint32_t vinterp_base[4];
++   uint32_t flatshade_base[2];
++   bool has_rasterflat;
++   struct fd3_program_pass_cache pass[2]; /* [0]=render (vs,fs), [1]=binning (bs,fs) */
+ };
+ 
+ static inline struct fd3_program_state *
+diff --git a/src/gallium/drivers/freedreno/ir3/ir3_cache.c b/src/gallium/drivers/freedreno/ir3/ir3_cache.c
+index d7fc9b9030b..0ab1d990f08 100644
+--- a/src/gallium/drivers/freedreno/ir3/ir3_cache.c
++++ b/src/gallium/drivers/freedreno/ir3/ir3_cache.c
+@@ -31,6 +31,8 @@ key_equals(const void *_a, const void *_b)
+    return memcmp(a, b, sizeof(struct ir3_cache_key)) == 0;
+ }
+ 
++#define IR3_CACHE_MRU_SIZE 4
++
+ struct ir3_cache {
+    /* cache mapping gallium/etc shader state-objs + shader-key to backend
+     * specific state-object
+@@ -39,6 +41,11 @@ struct ir3_cache {
+ 
+    const struct ir3_cache_funcs *funcs;
+    void *data;
++
++   /* Small MRU front-cache to skip XXH32 + hash-table lookup on repeated or
++    * alternating draw programs. Invalidated in ir3_cache_invalidate(). */
++   struct ir3_program_state *mru[IR3_CACHE_MRU_SIZE];
++   unsigned mru_next;
+ };
+ 
+ struct ir3_cache *
+@@ -71,12 +78,23 @@ struct ir3_program_state *
+ ir3_cache_lookup(struct ir3_cache *cache, const struct ir3_cache_key *key,
+                  struct util_debug_callback *debug)
+ {
++   for (unsigned i = 0; i < IR3_CACHE_MRU_SIZE; i++) {
++      struct ir3_program_state *s = cache->mru[i];
++      if (s && s->key.fs == key->fs && s->key.vs == key->vs &&
++          memcmp(&s->key, key, sizeof(*key)) == 0) {
++         return s;
++      }
++   }
++
+    uint32_t hash = key_hash(key);
+    struct hash_entry *entry =
+       _mesa_hash_table_search_pre_hashed(cache->ht, hash, key);
+ 
+    if (entry) {
+-      return entry->data;
++      struct ir3_program_state *s = entry->data;
++      cache->mru[cache->mru_next] = s;
++      cache->mru_next = (cache->mru_next + 1u) & (IR3_CACHE_MRU_SIZE - 1u);
++      return s;
+    }
+ 
+    MESA_TRACE_FUNC();
+@@ -155,6 +173,8 @@ ir3_cache_lookup(struct ir3_cache *cache, const struct ir3_cache_key *key,
+     * is probably on the stack
+     */
+    _mesa_hash_table_insert_pre_hashed(cache->ht, hash, &state->key, state);
++   cache->mru[cache->mru_next] = state;
++   cache->mru_next = (cache->mru_next + 1u) & (IR3_CACHE_MRU_SIZE - 1u);
+ 
+    return state;
+ }
+@@ -168,6 +188,15 @@ ir3_cache_invalidate(struct ir3_cache *cache, void *stobj)
+    if (!cache)
+       return;
+ 
++   for (unsigned i = 0; i < IR3_CACHE_MRU_SIZE; i++) {
++      struct ir3_program_state *s = cache->mru[i];
++      if (s && ((s->key.fs == stobj) || (s->key.vs == stobj) ||
++                (s->key.ds == stobj) || (s->key.hs == stobj) ||
++                (s->key.gs == stobj))) {
++         cache->mru[i] = NULL;
++      }
++   }
++
+    hash_table_foreach (cache->ht, entry) {
+       const struct ir3_cache_key *key = entry->key;
+       if ((key->fs == stobj) || (key->vs == stobj) || (key->ds == stobj) ||

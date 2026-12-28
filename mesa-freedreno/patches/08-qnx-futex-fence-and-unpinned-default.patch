@@ -1,0 +1,156 @@
+diff --git a/src/util/u_queue.h b/src/util/u_queue.h
+--- a/src/util/u_queue.h
++++ b/src/util/u_queue.h
+@@ -87,6 +87,10 @@
+    /* no-op */
+ }
+ 
++#ifdef UTIL_QUEUE_FENCE_QNX
++void _util_queue_fence_qnx_wake(const struct util_queue_fence *fence);
++#endif
++
+ static inline void
+ util_queue_fence_signal(struct util_queue_fence *fence)
+ {
+@@ -97,6 +101,9 @@
+ #ifdef UTIL_QUEUE_FENCE_FUTEX
+    if (val == 2)
+       futex_wake(&fence->val, INT32_MAX);
++#elif defined(UTIL_QUEUE_FENCE_QNX)
++   if (unlikely(val == 2))
++      _util_queue_fence_qnx_wake(fence);
+ #else
+    (void)val;
+ #endif
+diff --git a/src/util/u_queue.c b/src/util/u_queue.c
+--- a/src/util/u_queue.c
++++ b/src/util/u_queue.c
+@@ -160,34 +160,87 @@
+ #include <sched.h>
+ #include "util/os_time.h"
+ 
++#define QNX_FENCE_BUCKETS 64
++
++struct qnx_fence_bucket {
++   mtx_t mtx;
++   struct u_cnd_monotonic cond;
++};
++
++static struct qnx_fence_bucket qnx_fence_buckets[QNX_FENCE_BUCKETS];
++static once_flag qnx_fence_once = ONCE_FLAG_INIT;
++
++static void
++qnx_fence_init_buckets(void)
++{
++   for (unsigned i = 0; i < QNX_FENCE_BUCKETS; i++) {
++      (void)mtx_init(&qnx_fence_buckets[i].mtx, mtx_plain);
++      u_cnd_monotonic_init(&qnx_fence_buckets[i].cond);
++   }
++}
++
++static inline struct qnx_fence_bucket *
++qnx_fence_bucket_for(const struct util_queue_fence *fence)
++{
++   call_once(&qnx_fence_once, qnx_fence_init_buckets);
++   uintptr_t h = (uintptr_t)fence >> 4;
++   h ^= h >> 6;
++   return &qnx_fence_buckets[h & (QNX_FENCE_BUCKETS - 1)];
++}
++
++void
++_util_queue_fence_qnx_wake(const struct util_queue_fence *fence)
++{
++   struct qnx_fence_bucket *b = qnx_fence_bucket_for(fence);
++   mtx_lock(&b->mtx);
++   u_cnd_monotonic_broadcast(&b->cond);
++   mtx_unlock(&b->mtx);
++}
++
+ void
+ _util_queue_fence_wait(struct util_queue_fence *fence)
+ {
+-   unsigned spins = 0;
++   for (unsigned spins = 0; spins < 64; spins++) {
++      if (p_atomic_read(&fence->val) == 0)
++         return;
++      __asm__ __volatile__("" ::: "memory");
++   }
++   struct qnx_fence_bucket *b = qnx_fence_bucket_for(fence);
++   mtx_lock(&b->mtx);
+    while (p_atomic_read(&fence->val) != 0) {
+-      if (++spins < 64) {
+-         __asm__ __volatile__("" ::: "memory");
+-      } else {
+-         sched_yield();
+-      }
++      uint32_t v = p_atomic_cmpxchg(&fence->val, 1, 2);
++      if (v == 0)
++         break;
++      u_cnd_monotonic_wait(&b->cond, &b->mtx);
+    }
++   mtx_unlock(&b->mtx);
+ }
+ 
+ bool
+ _util_queue_fence_wait_timeout(struct util_queue_fence *fence,
+                                int64_t abs_timeout)
+ {
+-   unsigned spins = 0;
+-   while (p_atomic_read(&fence->val) != 0) {
++   for (unsigned spins = 0; spins < 64; spins++) {
++      if (p_atomic_read(&fence->val) == 0)
++         return true;
+       if (os_time_get_nano() >= abs_timeout)
+          return false;
+-      if (++spins < 64) {
+-         __asm__ __volatile__("" ::: "memory");
+-      } else {
+-         sched_yield();
+-      }
++      __asm__ __volatile__("" ::: "memory");
++   }
++   struct timespec ts;
++   timespec_from_nsec(&ts, abs_timeout);
++   struct qnx_fence_bucket *b = qnx_fence_bucket_for(fence);
++   mtx_lock(&b->mtx);
++   while (p_atomic_read(&fence->val) != 0) {
++      uint32_t v = p_atomic_cmpxchg(&fence->val, 1, 2);
++      if (v == 0)
++         break;
++      if (u_cnd_monotonic_timedwait(&b->cond, &b->mtx, &ts) != thrd_success)
++         break;
+    }
+-   return true;
++   bool signalled = p_atomic_read(&fence->val) == 0;
++   mtx_unlock(&b->mtx);
++   return signalled;
+ }
+ #endif
+ 
+@@ -305,12 +358,13 @@
+       snprintf(name, sizeof(name), "%s%i", queue->name, thread_index);
+       u_thread_setname(name);
+ #if defined(__QNXNTO__)
+-      /* Pin Mesa worker threads on QNX APQ8064 to avoid SMP lazy-VFP traps:
+-       *   "gl" (glthread) -> CPU 1 (override via QFD_GLTHREAD_CPU=-1)
+-       *   "sq" (submitq)  -> CPU 3 + SCHED_FIFO prio 20 (QFD_SUBQ_CPU=-1) */
++      /* Opt-in CPU pinning for Mesa workers on QNX APQ8064 (default unpinned
++       * so SMP load-balances cleanly alongside multi-threaded cores):
++       *   "gl" (glthread) -> QFD_GLTHREAD_CPU
++       *   "sq" (submitq)  -> SCHED_FIFO prio 20 + optional QFD_SUBQ_CPU */
+       if (strcmp(queue->name, "gl") == 0) {
+          const char *ge = getenv("QFD_GLTHREAD_CPU");
+-         int cpu = ge ? atoi(ge) : 1;
++         int cpu = ge ? atoi(ge) : -1;
+          if (cpu >= 0 && cpu < 4)
+             (void)ThreadCtl(_NTO_TCTL_RUNMASK, (void *)(uintptr_t)(1u << (unsigned)cpu));
+       } else if (strcmp(queue->name, "sq") == 0) {
+@@ -319,7 +373,7 @@
+          sp.sched_priority = 20;
+          (void)pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+          const char *se = getenv("QFD_SUBQ_CPU");
+-         int cpu = se ? atoi(se) : 3;
++         int cpu = se ? atoi(se) : -1;
+          if (cpu >= 0 && cpu < 4)
+             (void)ThreadCtl(_NTO_TCTL_RUNMASK, (void *)(uintptr_t)(1u << (unsigned)cpu));
+       }

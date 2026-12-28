@@ -1,0 +1,45 @@
+diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
+index 9660d87a884..f5e4d82f861 100644
+--- a/src/freedreno/drm/freedreno_bo.c
++++ b/src/freedreno/drm/freedreno_bo.c
+@@ -692,6 +692,11 @@ fd_bo_upload(struct fd_bo *bo, void *src, unsigned off, unsigned len)
+    }
+ 
+    memcpy((uint8_t *)fd_bo_map_for_upload(bo) + off, src, len);
++#if defined(__QNXNTO__) && (defined(__ARM_ARCH_7A__) || defined(__ARM_ARCH_7__))
++   /* Drain this core's WC/store buffer to PoC before worker threads signal
++    * completion fences (which only emit inner-shareable barriers). */
++   __asm__ __volatile__("dsb sy" ::: "memory");
++#endif
+ }
+ 
+ bool
+diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+index cc3b8da1460..b220cb5ce8d 100644
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+@@ -306,6 +306,12 @@ flush_deferred_submits(struct fd_device *dev)
+    DEBUG_MSG("enqueue: %u", submit->fence);
+ 
+    if (fd_device_threaded_submit(submit->pipe->dev)) {
++#if defined(__QNXNTO__) && (defined(__ARM_ARCH_7A__) || defined(__ARM_ARCH_7__))
++      /* Drain this producer core's write-combining buffer (ringbuffers, VBOs,
++       * textures) to PoC before handing off to sq0 on another core, whose own
++       * barrier does not flush sibling cores' WC buffers. */
++      __asm__ __volatile__("dsb sy" ::: "memory");
++#endif
+       util_queue_add_job(&submit->pipe->dev->submit_queue,
+                          submit, fence,
+                          fd_submit_sp_flush_execute,
+diff --git a/src/gallium/drivers/freedreno/ir3/ir3_cache.c b/src/gallium/drivers/freedreno/ir3/ir3_cache.c
+index 3ad3d9c565e..d7fc9b9030b 100644
+--- a/src/gallium/drivers/freedreno/ir3/ir3_cache.c
++++ b/src/gallium/drivers/freedreno/ir3/ir3_cache.c
+@@ -174,7 +174,6 @@ ir3_cache_invalidate(struct ir3_cache *cache, void *stobj)
+           (key->hs == stobj) || (key->gs == stobj)) {
+          cache->funcs->destroy_state(cache->data, entry->data);
+          _mesa_hash_table_remove(cache->ht, entry);
+-         return;
+       }
+    }
+ }

@@ -1,0 +1,375 @@
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_draw.c b/src/gallium/drivers/freedreno/a3xx/fd3_draw.c
+index c581ba4b007..1a7dc6ae666 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_draw.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_draw.c
+@@ -18,6 +18,7 @@
+ #include "fd3_context.h"
+ #include "fd3_draw.h"
+ #include "fd3_emit.h"
++#include "fd3_fast_clear.h"
+ #include "fd3_format.h"
+ #include "fd3_program.h"
+ #include "fd3_zsa.h"
+@@ -168,4 +169,5 @@ fd3_draw_init(struct pipe_context *pctx) disable_thread_safety_analysis
+ {
+    struct fd_context *ctx = fd_context(pctx);
+    ctx->draw_vbos = fd3_draw_vbos;
++   ctx->clear = fd3_clear;
+ }
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c b/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c
+index 8955837a9fa..478b71b7688 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c
+@@ -18,12 +18,13 @@
+ 
+ #include "fd3_context.h"
+ #include "fd3_emit.h"
++#include "fd3_fast_clear.h"
+ #include "fd3_format.h"
+ #include "fd3_gmem.h"
+ #include "fd3_program.h"
+ #include "fd3_zsa.h"
+ 
+-static void
++void
+ fd3_gmem_emit_set_prog(struct fd_context *ctx, struct fd3_emit *emit,
+                        struct fd_program_stateobj *prog)
+ {
+@@ -358,95 +359,11 @@ static void
+ fd3_emit_tile_gmem2mem(struct fd_batch *batch,
+                        const struct fd_tile *tile) assert_dt
+ {
+-   struct fd_context *ctx = batch->ctx;
+-   struct fd_ringbuffer *ring = batch->gmem;
+    const struct fd_gmem_stateobj *gmem = batch->gmem_state;
+    struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+-   struct fd3_emit emit = {.debug = &ctx->debug,
+-                           .vtx = &ctx->solid_vbuf_state,
+-                           .key = {
+-                              .vs = ctx->solid_prog.vs,
+-                              .fs = ctx->solid_prog.fs,
+-                           }};
+    int i;
+ 
+-   emit.prog = fd3_program_state(
+-      ir3_cache_lookup(ctx->shader_cache, &emit.key, &ctx->debug));
+-
+-   OUT_PKT0(ring, REG_A3XX_RB_DEPTH_CONTROL, 1);
+-   OUT_RING(ring, A3XX_RB_DEPTH_CONTROL_ZFUNC(FUNC_NEVER));
+-
+-   OUT_PKT0(ring, REG_A3XX_RB_STENCIL_CONTROL, 1);
+-   OUT_RING(ring, A3XX_RB_STENCIL_CONTROL_FUNC(FUNC_NEVER) |
+-                     A3XX_RB_STENCIL_CONTROL_FAIL(STENCIL_KEEP) |
+-                     A3XX_RB_STENCIL_CONTROL_ZPASS(STENCIL_KEEP) |
+-                     A3XX_RB_STENCIL_CONTROL_ZFAIL(STENCIL_KEEP) |
+-                     A3XX_RB_STENCIL_CONTROL_FUNC_BF(FUNC_NEVER) |
+-                     A3XX_RB_STENCIL_CONTROL_FAIL_BF(STENCIL_KEEP) |
+-                     A3XX_RB_STENCIL_CONTROL_ZPASS_BF(STENCIL_KEEP) |
+-                     A3XX_RB_STENCIL_CONTROL_ZFAIL_BF(STENCIL_KEEP));
+-
+-   OUT_PKT0(ring, REG_A3XX_RB_STENCILREFMASK, 2);
+-   OUT_RING(ring, 0xff000000 | A3XX_RB_STENCILREFMASK_STENCILREF(0) |
+-                     A3XX_RB_STENCILREFMASK_STENCILMASK(0) |
+-                     A3XX_RB_STENCILREFMASK_STENCILWRITEMASK(0xff));
+-   OUT_RING(ring, 0xff000000 | A3XX_RB_STENCILREFMASK_STENCILREF(0) |
+-                     A3XX_RB_STENCILREFMASK_STENCILMASK(0) |
+-                     A3XX_RB_STENCILREFMASK_STENCILWRITEMASK(0xff));
+-
+-   OUT_PKT0(ring, REG_A3XX_GRAS_SU_MODE_CONTROL, 1);
+-   OUT_RING(ring, A3XX_GRAS_SU_MODE_CONTROL_LINEHALFWIDTH(0));
+-
+-   OUT_PKT0(ring, REG_A3XX_GRAS_CL_CLIP_CNTL, 1);
+-   OUT_RING(ring, 0x00000000); /* GRAS_CL_CLIP_CNTL */
+-
+-   fd_wfi(batch, ring);
+-   OUT_PKT0(ring, REG_A3XX_GRAS_CL_VPORT_XOFFSET, 6);
+-   OUT_RING(ring, A3XX_GRAS_CL_VPORT_XOFFSET((float)pfb->width / 2.0f - 0.5f));
+-   OUT_RING(ring, A3XX_GRAS_CL_VPORT_XSCALE((float)pfb->width / 2.0f));
+-   OUT_RING(ring, A3XX_GRAS_CL_VPORT_YOFFSET((float)pfb->height / 2.0f - 0.5f));
+-   OUT_RING(ring, A3XX_GRAS_CL_VPORT_YSCALE(-(float)pfb->height / 2.0f));
+-   OUT_RING(ring, A3XX_GRAS_CL_VPORT_ZOFFSET(0.0f));
+-   OUT_RING(ring, A3XX_GRAS_CL_VPORT_ZSCALE(1.0f));
+-
+-   OUT_PKT0(ring, REG_A3XX_RB_MODE_CONTROL, 1);
+-   OUT_RING(ring, A3XX_RB_MODE_CONTROL_RENDER_MODE(RB_RESOLVE_PASS) |
+-                     A3XX_RB_MODE_CONTROL_MARB_CACHE_SPLIT_MODE |
+-                     A3XX_RB_MODE_CONTROL_MRT(0));
+-
+-   OUT_PKT0(ring, REG_A3XX_RB_RENDER_CONTROL, 1);
+-   OUT_RING(ring,
+-            A3XX_RB_RENDER_CONTROL_DISABLE_COLOR_PIPE |
+-               A3XX_RB_RENDER_CONTROL_ENABLE_GMEM |
+-               A3XX_RB_RENDER_CONTROL_ALPHA_TEST_FUNC(FUNC_NEVER) |
+-               A3XX_RB_RENDER_CONTROL_BIN_WIDTH(batch->gmem_state->bin_w));
+-
+-   OUT_PKT0(ring, REG_A3XX_GRAS_SC_CONTROL, 1);
+-   OUT_RING(ring, A3XX_GRAS_SC_CONTROL_RENDER_MODE(RB_RESOLVE_PASS) |
+-                     A3XX_GRAS_SC_CONTROL_MSAA_SAMPLES(MSAA_ONE) |
+-                     A3XX_GRAS_SC_CONTROL_RASTER_MODE(1));
+-
+-   OUT_PKT0(ring, REG_A3XX_PC_PRIM_VTX_CNTL, 1);
+-   OUT_RING(ring,
+-            A3XX_PC_PRIM_VTX_CNTL_STRIDE_IN_VPC(0) |
+-               A3XX_PC_PRIM_VTX_CNTL_POLYMODE_FRONT_PTYPE(PC_DRAW_TRIANGLES) |
+-               A3XX_PC_PRIM_VTX_CNTL_POLYMODE_BACK_PTYPE(PC_DRAW_TRIANGLES) |
+-               A3XX_PC_PRIM_VTX_CNTL_PROVOKING_VTX_LAST);
+-
+-   OUT_PKT0(ring, REG_A3XX_GRAS_SC_WINDOW_SCISSOR_TL, 2);
+-   OUT_RING(ring, A3XX_GRAS_SC_WINDOW_SCISSOR_TL_X(0) |
+-                     A3XX_GRAS_SC_WINDOW_SCISSOR_TL_Y(0));
+-   OUT_RING(ring, A3XX_GRAS_SC_WINDOW_SCISSOR_BR_X(pfb->width - 1) |
+-                     A3XX_GRAS_SC_WINDOW_SCISSOR_BR_Y(pfb->height - 1));
+-
+-   OUT_PKT0(ring, REG_A3XX_VFD_INDEX_MIN, 4);
+-   OUT_RING(ring, 0); /* VFD_INDEX_MIN */
+-   OUT_RING(ring, 2); /* VFD_INDEX_MAX */
+-   OUT_RING(ring, 0); /* VFD_INSTANCEID_OFFSET */
+-   OUT_RING(ring, 0); /* VFD_INDEX_OFFSET */
+-
+-   fd3_program_emit(ring, &emit, 0, NULL);
+-   fd3_emit_vertex_bufs(ring, &emit);
++   emit_resolve_pass_setup(batch);
+ 
+    if (batch->resolve & (FD_BUFFER_DEPTH | FD_BUFFER_STENCIL)) {
+       struct fd_resource *rsc = fd_resource(pfb->zsbuf.texture);
+@@ -469,15 +386,7 @@ fd3_emit_tile_gmem2mem(struct fd_batch *batch,
+       }
+    }
+ 
+-   OUT_PKT0(ring, REG_A3XX_RB_MODE_CONTROL, 1);
+-   OUT_RING(ring, A3XX_RB_MODE_CONTROL_RENDER_MODE(RB_RENDERING_PASS) |
+-                     A3XX_RB_MODE_CONTROL_MARB_CACHE_SPLIT_MODE |
+-                     A3XX_RB_MODE_CONTROL_MRT(MAX2(1, pfb->nr_cbufs) - 1));
+-
+-   OUT_PKT0(ring, REG_A3XX_GRAS_SC_CONTROL, 1);
+-   OUT_RING(ring, A3XX_GRAS_SC_CONTROL_RENDER_MODE(RB_RENDERING_PASS) |
+-                     A3XX_GRAS_SC_CONTROL_MSAA_SAMPLES(MSAA_ONE) |
+-                     A3XX_GRAS_SC_CONTROL_RASTER_MODE(0));
++   emit_rendering_pass_restore(batch);
+ }
+ 
+ /* transfer from system memory to gmem */
+@@ -735,6 +644,9 @@ fd3_emit_sysmem_prep(struct fd_batch *batch) assert_dt
+    struct fd_ringbuffer *ring = batch->gmem;
+    uint32_t i, pitch = 0;
+ 
++   if (batch->nondraw)
++      return;
++
+    for (i = 0; i < pfb->nr_cbufs; i++) {
+       struct pipe_surface *psurf = &pfb->cbufs[i];
+       if (!psurf->texture)
+@@ -1074,5 +986,7 @@ fd3_gmem_init(struct pipe_context *pctx) disable_thread_safety_analysis
+    ctx->emit_tile_prep = fd3_emit_tile_prep;
+    ctx->emit_tile_mem2gmem = fd3_emit_tile_mem2gmem;
+    ctx->emit_tile_renderprep = fd3_emit_tile_renderprep;
++   ctx->emit_tile = fd3_emit_tile;
+    ctx->emit_tile_gmem2mem = fd3_emit_tile_gmem2mem;
++   ctx->buffer_upload = fd3_buffer_upload;
+ }
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_gmem.h b/src/gallium/drivers/freedreno/a3xx/fd3_gmem.h
+index 80151e91ed9..906134d4a5f 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_gmem.h
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_gmem.h
+@@ -11,6 +11,13 @@
+ 
+ #include "pipe/p_context.h"
+ 
++struct fd_context;
++struct fd3_emit;
++struct fd_program_stateobj;
++
++void fd3_gmem_emit_set_prog(struct fd_context *ctx, struct fd3_emit *emit,
++                            struct fd_program_stateobj *prog);
++
+ void fd3_gmem_init(struct pipe_context *pctx);
+ 
+ #endif /* FD3_GMEM_H_ */
+diff --git a/src/gallium/drivers/freedreno/freedreno_draw.c b/src/gallium/drivers/freedreno/freedreno_draw.c
+index eaf690cba70..94d68ab3e7a 100644
+--- a/src/gallium/drivers/freedreno/freedreno_draw.c
++++ b/src/gallium/drivers/freedreno/freedreno_draw.c
+@@ -492,6 +492,35 @@ batch_clear_tracking(struct fd_batch *batch, unsigned buffers) assert_dt
+    fd_screen_unlock(ctx->screen);
+ }
+ 
++static bool
++can_fast_clear(struct pipe_framebuffer_state *pfb, unsigned buffers,
++               uint32_t color_clear_mask, uint8_t stencil_clear_mask,
++               const struct pipe_scissor_state *scissor_state)
++{
++   if (scissor_state &&
++       (scissor_state->minx > 0 || scissor_state->miny > 0 ||
++        scissor_state->maxx < pfb->width || scissor_state->maxy < pfb->height))
++      return false;
++
++   if ((buffers & PIPE_CLEAR_STENCIL) && (stencil_clear_mask != 0xff))
++      return false;
++
++   if (buffers & PIPE_CLEAR_COLOR) {
++      for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
++         if (!pfb->cbufs[i].texture)
++            continue;
++         if (!(buffers & (PIPE_CLEAR_COLOR0 << i)))
++            continue;
++         unsigned surf_mask = util_format_colormask(
++            util_format_description(pfb->cbufs[i].format));
++         if (((color_clear_mask >> (4 * i)) & surf_mask) != surf_mask)
++            return false;
++      }
++   }
++
++   return true;
++}
++
+ static void
+ fd_clear(struct pipe_context *pctx, unsigned buffers,
+          uint32_t color_clear_mask, uint8_t stencil_clear_mask,
+@@ -537,7 +566,9 @@ fd_clear(struct pipe_context *pctx, unsigned buffers,
+     */
+    bool fallback = true;
+ 
+-   if (ctx->clear) {
++   if (ctx->clear &&
++       can_fast_clear(pfb, buffers, color_clear_mask, stencil_clear_mask,
++                      scissor_state)) {
+       fd_batch_update_queries(batch);
+ 
+       if (ctx->clear(ctx, buffers, color, depth, stencil)) {
+diff --git a/src/gallium/drivers/freedreno/meson.build b/src/gallium/drivers/freedreno/meson.build
+index b04379b7616..0b27116368a 100644
+--- a/src/gallium/drivers/freedreno/meson.build
++++ b/src/gallium/drivers/freedreno/meson.build
+@@ -205,6 +205,86 @@ files_libfreedreno = files(
+   'ir3/ir3_gallium.h',
+ )
+ 
++# The QNX GSL transport targets the HU's Adreno 320.  Avoid pulling
++# newer-generation C++ into the QNX 6.5 toolchain and keep this driver
++# restricted to hardware the backend can actually expose.
++if with_qnx_gsl
++  files_libfreedreno = files(
++    'driinfo_freedreno.h',
++    'freedreno_autotune.c',
++    'freedreno_autotune.h',
++    'freedreno_batch.c',
++    'freedreno_batch.h',
++    'freedreno_batch_cache.c',
++    'freedreno_batch_cache.h',
++    'freedreno_blitter.c',
++    'freedreno_blitter.h',
++    'freedreno_context.c',
++    'freedreno_context.h',
++    'freedreno_draw.c',
++    'freedreno_draw.h',
++    'freedreno_fence.c',
++    'freedreno_fence.h',
++    'freedreno_gmem.c',
++    'freedreno_gmem.h',
++    'freedreno_program.c',
++    'freedreno_program.h',
++    'freedreno_query.c',
++    'freedreno_query.h',
++    'freedreno_query_acc.c',
++    'freedreno_query_acc.h',
++    'freedreno_query_hw.c',
++    'freedreno_query_hw.h',
++    'freedreno_query_sw.c',
++    'freedreno_query_sw.h',
++    'freedreno_resource.c',
++    'freedreno_resource.h',
++    'freedreno_screen.c',
++    'freedreno_screen.h',
++    'freedreno_state.c',
++    'freedreno_state.h',
++    'freedreno_texture.c',
++    'freedreno_texture.h',
++    'freedreno_util.c',
++    'freedreno_util.h',
++    'a3xx/fd3_blend.c',
++    'a3xx/fd3_blend.h',
++    'a3xx/fd3_context.c',
++    'a3xx/fd3_context.h',
++    'a3xx/fd3_draw.c',
++    'a3xx/fd3_draw.h',
++    'a3xx/fd3_emit.c',
++    'a3xx/fd3_emit.h',
++    'a3xx/fd3_fast_clear.c',
++    'a3xx/fd3_fast_clear.h',
++    'a3xx/fd3_format.c',
++    'a3xx/fd3_format.h',
++    'a3xx/fd3_gmem.c',
++    'a3xx/fd3_gmem.h',
++    'a3xx/fd3_program.c',
++    'a3xx/fd3_program.h',
++    'a3xx/fd3_query.c',
++    'a3xx/fd3_query.h',
++    'a3xx/fd3_rasterizer.c',
++    'a3xx/fd3_rasterizer.h',
++    'a3xx/fd3_resource.c',
++    'a3xx/fd3_resource.h',
++    'a3xx/fd3_screen.c',
++    'a3xx/fd3_screen.h',
++    'a3xx/fd3_texture.c',
++    'a3xx/fd3_texture.h',
++    'a3xx/fd3_zsa.c',
++    'a3xx/fd3_zsa.h',
++    'ir3/ir3_cache.c',
++    'ir3/ir3_cache.h',
++    'ir3/ir3_const.h',
++    'ir3/ir3_descriptor.c',
++    'ir3/ir3_descriptor.h',
++    'ir3/ir3_gallium.c',
++    'ir3/ir3_gallium.h',
++  )
++endif
++
+ freedreno_tracepoints = custom_target(
+   'freedreno_tracepoints.[ch]',
+   input: 'freedreno_tracepoints.py',
+@@ -252,12 +332,14 @@ freedreno_cpp_args += cpp.get_supported_arguments([
+ ])
+ 
+ libfreedreno_dependencies = [
+-  dep_libdrm,
+   idep_mesautil,
+   idep_nir_headers,
+   idep_libfreedreno_common,
+   idep_u_tracepoints,
+ ]
++if not with_qnx_gsl
++  libfreedreno_dependencies += dep_libdrm
++endif
+ 
+ if with_perfetto
+   libfreedreno_dependencies += dep_perfetto
+@@ -278,6 +360,11 @@ libfreedreno = static_library(
+   dependencies : libfreedreno_dependencies,
+ )
+ 
++driver_freedreno_dependencies = [idep_nir]
++if not with_qnx_gsl
++  driver_freedreno_dependencies += idep_xmlconfig
++endif
++
+ driver_freedreno = declare_dependency(
+   compile_args : '-DGALLIUM_FREEDRENO',
+   link_with : [
+@@ -289,12 +376,13 @@ driver_freedreno = declare_dependency(
+     libfreedreno_layout,
+     libfreedreno_perfcntrs
+   ],
+-  dependencies : [
+-    idep_nir,
+-    idep_xmlconfig,
+-  ],
++  dependencies : driver_freedreno_dependencies,
+ )
+ 
++if with_qnx_gsl
++  subdir('qnx')
++endif
++
+ gmemtool = executable(
+   'gmemtool',
+   [

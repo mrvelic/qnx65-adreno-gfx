@@ -1,0 +1,99 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4885139..85af1b3 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -125,30 +125,32 @@ if (NOT PNG_INCLUDE_PATH OR NOT PNG_LIBRARY)
+ endif ()
+ 
+ # vulkan-validationlayers.  Supported only on 64-bit
+-if ("${DE_CPU}" STREQUAL "DE_CPU_X86_64" OR "${DE_CPU}" STREQUAL "DE_CPU_ARM_64")
++# [qnx-mib2q] EXISTS guard: not checked out in a GLES-only sparse checkout.
++if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/vulkan-validationlayers" AND ("${DE_CPU}" STREQUAL "DE_CPU_X86_64" OR "${DE_CPU}" STREQUAL "DE_CPU_ARM_64"))
+ 	add_subdirectory(external/vulkan-validationlayers ${MAYBE_EXCLUDE_FROM_ALL})
+ endif ()
+ 
++# [qnx-mib2q] GLES-only cross build: Vulkan-only dependencies stripped.
+ # spirv-tools
+-add_subdirectory(external/spirv-tools EXCLUDE_FROM_ALL)
++#add_subdirectory(external/spirv-tools EXCLUDE_FROM_ALL)
+ 
+ # glslang
+-add_subdirectory(external/glslang EXCLUDE_FROM_ALL)
++#add_subdirectory(external/glslang EXCLUDE_FROM_ALL)
+ 
+ # spirv-headers
+-set(SPIRV_INCLUDE_PATH "${PROJECT_SOURCE_DIR}/external/spirv-headers/src/include")
+-if (NOT EXISTS ${SPIRV_INCLUDE_PATH})
+-	message(FATAL_ERROR "SPIR-V headers not found, please run external/fetch_sources.py")
+-endif()
+-include_directories(${SPIRV_INCLUDE_PATH})
++#set(SPIRV_INCLUDE_PATH "${PROJECT_SOURCE_DIR}/external/spirv-headers/src/include")
++#if (NOT EXISTS ${SPIRV_INCLUDE_PATH})
++#	message(FATAL_ERROR "SPIR-V headers not found, please run external/fetch_sources.py")
++#endif()
++#include_directories(${SPIRV_INCLUDE_PATH})
+ 
+ # Amber
+-add_subdirectory(external/amber EXCLUDE_FROM_ALL)
+-include_directories(external/amber)
++#add_subdirectory(external/amber EXCLUDE_FROM_ALL)
++#include_directories(external/amber)
+ 
+ # jsoncpp
+-add_subdirectory(external/jsoncpp EXCLUDE_FROM_ALL)
+-include_directories(external/jsoncpp/src/include)
++#add_subdirectory(external/jsoncpp EXCLUDE_FROM_ALL)
++#include_directories(external/jsoncpp/src/include)
+ 
+ # RenderDoc API
+ include_directories(external/renderdoc/src)
+@@ -418,7 +420,8 @@ macro (add_data_file MODULE_NAME SRC_FILE DST_FILE)
+ endmacro (add_data_file)
+ 
+ add_subdirectory(framework ${MAYBE_EXCLUDE_FROM_ALL})
+-add_subdirectory(external/vulkancts/framework/vulkan ${MAYBE_EXCLUDE_FROM_ALL})
++# [qnx-mib2q] GLES-only cross build: Vulkan CTS tree not required.
++#add_subdirectory(external/vulkancts/framework/vulkan ${MAYBE_EXCLUDE_FROM_ALL})
+ 
+ if (DE_COMPILER_IS_MSC)
+ 	add_compile_options(/bigobj) # Required by glsBuiltinPrecisionTests.cpp
+@@ -430,10 +433,11 @@ if (DE_COMPILER_IS_GCC)
+ endif ()
+ 
+ add_subdirectory(modules ${MAYBE_EXCLUDE_FROM_ALL})
+-add_subdirectory(external/vulkancts/modules/vulkan ${MAYBE_EXCLUDE_FROM_ALL})
+-add_subdirectory(external/vulkancts/vkscserver ${MAYBE_EXCLUDE_FROM_ALL})
+-add_subdirectory(external/vulkancts/vkscpc ${MAYBE_EXCLUDE_FROM_ALL})
+-add_subdirectory(external/openglcts ${MAYBE_EXCLUDE_FROM_ALL})
++# [qnx-mib2q] GLES-only cross build: Vulkan + OpenGL-CTS wrapper trees not required.
++#add_subdirectory(external/vulkancts/modules/vulkan ${MAYBE_EXCLUDE_FROM_ALL})
++#add_subdirectory(external/vulkancts/vkscserver ${MAYBE_EXCLUDE_FROM_ALL})
++#add_subdirectory(external/vulkancts/vkscpc ${MAYBE_EXCLUDE_FROM_ALL})
++#add_subdirectory(external/openglcts ${MAYBE_EXCLUDE_FROM_ALL})
+ 
+ # Single-binary targets
+ if (DEQP_ANDROID_APP)
+diff --git a/modules/CMakeLists.txt b/modules/CMakeLists.txt
+index 3650793..4d9e8cb 100644
+--- a/modules/CMakeLists.txt
++++ b/modules/CMakeLists.txt
+@@ -6,7 +6,7 @@ add_subdirectory(gles31)
+ add_subdirectory(egl)
+ 
+ # Misc
+-add_subdirectory(internal)
++#add_subdirectory(internal)
+ 
+ # Pass DEQP_MODULE_LIBRARIES and DEQP_MODULE_ENTRY_POINTS
+ set(DEQP_MODULE_LIBRARIES ${DEQP_MODULE_LIBRARIES} PARENT_SCOPE)
+diff --git a/modules/gles3/CMakeLists.txt b/modules/gles3/CMakeLists.txt
+index b9d279e..c43653e 100644
+--- a/modules/gles3/CMakeLists.txt
++++ b/modules/gles3/CMakeLists.txt
+@@ -46,4 +46,5 @@ add_deqp_module(deqp-gles3 "${DEQP_GLES3_SRCS}" "${DEQP_GLES3_LIBS}" "tcutil-pla
+ # Data directories
+ add_data_dir(deqp-gles3 ../../data/gles3/data								gles3/data)
+ add_data_dir(deqp-gles3 ../../data/gles3/shaders							gles3/shaders)
+-add_data_dir(deqp-gles3 ../../external/graphicsfuzz/data/gles3/graphicsfuzz	gles3/graphicsfuzz)
++# [qnx-mib2q] graphicsfuzz data lives in external/ (not fetched); needed only for dEQP-GLES3 functional.shaders.graphicsfuzz cases
++#add_data_dir(deqp-gles3 ../../external/graphicsfuzz/data/gles3/graphicsfuzz			gles3/graphicsfuzz)

@@ -32,12 +32,12 @@ only layouts and prototypes supported by local binary evidence.
   driver uses the better-confirmed `gsl_command_issueib_sync` path.
 
 The current evidence report is
-`output/r2/mu1316-gsl-port-boundary-20260908.md`. The next hardware step is a
+`docs/retroarch-qnx/re/gsl-port-boundary.md` (legacy: `docs/legacy/mu1316-gsl-port-boundary-20260908.md`). The next hardware step is a
 non-submitting loader/open/getinfo probe:
 
 ```sh
-tools/qnx-gsl-port/build-probe.sh
-tools/qnx-gsl-port/run-probe.sh
+./gsl-abi/build-probe.sh
+./gsl-abi/run-probe.sh
 ```
 
 The runner refuses to start while RetroArch is active. The probe performs no

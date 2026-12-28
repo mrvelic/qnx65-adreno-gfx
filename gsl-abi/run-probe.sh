@@ -3,11 +3,11 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$HERE/../.." && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
 SSH_SCRIPT="${AUDI_SSH:-$ROOT/../../audi_ssh.sh}"
-BINARY="$ROOT/build/qnx_gsl_probe"
+BINARY="$ROOT/build/gsl-abi/qnx_gsl_probe"
 REMOTE_BINARY=/tmp/qnx_gsl_probe
-OUT_ROOT="$ROOT/build/gsl-probe"
+OUT_ROOT="$ROOT/build/gsl-abi/runs"
 build=1
 probe_args=()
 
@@ -52,7 +52,7 @@ for arg in "${probe_args[@]}"; do
    remote_args+=" '$arg'"
 done
 
-remote_env='export LD_LIBRARY_PATH=/mnt/app/root/retroarch/lib:/mnt/app/eso/lib:/mnt/app/armle/lib:/mnt/app/armle/usr/lib:/eso/lib:/eso/lib/factories:/armle/lib:/lib:/usr/lib:/proc/boot; export GRAPHICS_ROOT=/proc/boot/; export IPL_CONFIG_DIR=/etc/eso/production;'
+remote_env='export LD_LIBRARY_PATH=/mnt/app/eso/lib:/mnt/app/armle/lib:/mnt/app/armle/usr/lib:/eso/lib:/eso/lib/factories:/armle/lib:/lib:/usr/lib:/proc/boot; export GRAPHICS_ROOT=/proc/boot/; export IPL_CONFIG_DIR=/etc/eso/production;'
 remote_command="$remote_env $REMOTE_BINARY$remote_args"
 
 stamp="$(date +%Y%m%d-%H%M%S)"

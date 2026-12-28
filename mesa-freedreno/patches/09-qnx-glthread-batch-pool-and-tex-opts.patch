@@ -1,0 +1,875 @@
+diff --git a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
+--- a/src/freedreno/drm/freedreno_priv.h
++++ b/src/freedreno/drm/freedreno_priv.h
+@@ -368,6 +368,11 @@
+ 
+    struct slab_parent_pool ring_pool;
+ 
++   /* Recycled fd_submit_sp structs (keeps hash tables & BO arrays warm,
++    * guarded by dev->submit_lock). */
++   struct list_head submit_pool;
++   unsigned submit_pool_count;
++
+    const struct fd_pipe_funcs *funcs;
+ };
+ 
+diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+@@ -440,31 +440,60 @@
+ }
+ 
+ static void
++fd_submit_sp_free_real(struct fd_submit_sp *fd_submit)
++{
++   _mesa_hash_table_destroy(fd_submit->bo_table, NULL);
++   _mesa_hash_table_destroy(fd_submit->suballoc_bo_table, NULL);
++   free(fd_submit->bos);
++   free(fd_submit->suballoc_bos);
++   free(fd_submit);
++}
++
++static void
+ fd_submit_sp_destroy(struct fd_submit *submit)
+ {
+    struct fd_submit_sp *fd_submit = to_fd_submit_sp(submit);
++   struct fd_pipe *pipe = submit->pipe;
++   struct fd_device *dev = submit->dev;
+ 
+-   if (fd_submit->suballoc_ring)
++   if (fd_submit->suballoc_ring) {
+       fd_ringbuffer_del(fd_submit->suballoc_ring);
++      fd_submit->suballoc_ring = NULL;
++   }
+ 
+-   _mesa_hash_table_destroy(fd_submit->bo_table, NULL);
+-   _mesa_hash_table_destroy(fd_submit->suballoc_bo_table, NULL);
+-
+-   // TODO it would be nice to have a way to assert() if all
+-   // rb's haven't been free'd back to the slab, because that is
+-   // an indication that we are leaking bo's
+    slab_destroy_child(&fd_submit->ring_pool);
+ 
+    fd_bo_del_array(fd_submit->bos, fd_submit->nr_bos);
+-   free(fd_submit->bos);
++   fd_submit->nr_bos = 0;
+ 
+    fd_bo_del_array(fd_submit->suballoc_bos, fd_submit->nr_suballoc_bos);
+-   free(fd_submit->suballoc_bos);
++   fd_submit->nr_suballoc_bos = 0;
+ 
+-   if (fd_submit->out_fence)
++   if (fd_submit->out_fence) {
+       fd_fence_del(fd_submit->out_fence);
++      fd_submit->out_fence = NULL;
++   }
+ 
+-   free(fd_submit);
++   if (pipe && dev) {
++      _mesa_hash_table_clear(fd_submit->bo_table, NULL);
++      _mesa_hash_table_clear(fd_submit->suballoc_bo_table, NULL);
++
++      simple_mtx_lock(&dev->submit_lock);
++      if (pipe->submit_pool_count < 16) {
++         submit->primary = NULL;
++         submit->pipe = NULL;
++         submit->dev = NULL;
++         submit->fence = 0;
++         fd_submit->in_fence_fd = -1;
++         list_add(&submit->node, &pipe->submit_pool);
++         pipe->submit_pool_count++;
++         simple_mtx_unlock(&dev->submit_lock);
++         return;
++      }
++      simple_mtx_unlock(&dev->submit_lock);
++   }
++
++   fd_submit_sp_free_real(fd_submit);
+ }
+ 
+ static const struct fd_submit_funcs submit_funcs = {
+@@ -476,18 +505,35 @@
+ struct fd_submit *
+ fd_submit_sp_new(struct fd_pipe *pipe, flush_submit_list_fn flush_submit_list)
+ {
+-   struct fd_submit_sp *fd_submit = calloc(1, sizeof(*fd_submit));
++   struct fd_submit_sp *fd_submit = NULL;
+    struct fd_submit *submit;
+ 
+-   fd_submit->bo_table = _mesa_pointer_hash_table_create(NULL);
+-   fd_submit->suballoc_bo_table = _mesa_pointer_hash_table_create(NULL);
++   simple_mtx_lock(&pipe->dev->submit_lock);
++   if (pipe->submit_pool_count > 0) {
++      submit = list_first_entry(&pipe->submit_pool, struct fd_submit, node);
++      list_del(&submit->node);
++      pipe->submit_pool_count--;
++      fd_submit = to_fd_submit_sp(submit);
++   }
++   simple_mtx_unlock(&pipe->dev->submit_lock);
++
++   if (!fd_submit) {
++      fd_submit = calloc(1, sizeof(*fd_submit));
++      fd_submit->bo_table = _mesa_pointer_hash_table_create(NULL);
++      fd_submit->suballoc_bo_table = _mesa_pointer_hash_table_create(NULL);
++   }
+ 
+    slab_create_child(&fd_submit->ring_pool, &pipe->ring_pool);
+ 
+    fd_submit->flush_submit_list = flush_submit_list;
+    fd_submit->seqno = seqno_next(&pipe->submit_seqno);
++   fd_submit->in_fence_fd = -1;
++   fd_submit->out_fence = NULL;
++   fd_submit->suballoc_ring = NULL;
+ 
+    submit = &fd_submit->base;
++   submit->primary = NULL;
++   submit->fence = 0;
+    submit->funcs = &submit_funcs;
+ 
+    return submit;
+@@ -498,11 +544,20 @@
+ {
+    // TODO tune size:
+    slab_create_parent(&pipe->ring_pool, sizeof(struct fd_ringbuffer_sp), 16);
++   list_inithead(&pipe->submit_pool);
++   pipe->submit_pool_count = 0;
+ }
+ 
+ void
+ fd_pipe_sp_ringpool_fini(struct fd_pipe *pipe)
+ {
++   if (pipe->submit_pool.next) {
++      foreach_submit_safe (submit, &pipe->submit_pool) {
++         list_del(&submit->node);
++         fd_submit_sp_free_real(to_fd_submit_sp(submit));
++      }
++      pipe->submit_pool_count = 0;
++   }
+    if (pipe->ring_pool.num_elements)
+       slab_destroy_parent(&pipe->ring_pool);
+ }
+diff --git a/src/gallium/drivers/freedreno/freedreno_batch.h b/src/gallium/drivers/freedreno/freedreno_batch.h
+--- a/src/gallium/drivers/freedreno/freedreno_batch.h
++++ b/src/gallium/drivers/freedreno/freedreno_batch.h
+@@ -303,9 +303,16 @@
+ 
+    /** set of dependent batches.. holds refs to dependent batches: */
+    uint32_t dependents_mask;
++
++   /** Intrusive link for fd_batch_cache.free_batches pool + reusable subpass: */
++   struct list_head pool_node;
++   struct fd_batch_subpass *cached_subpass;
+ };
+ 
+ struct fd_batch *fd_batch_create(struct fd_context *ctx, bool nondraw);
++void fd_batch_free_pooled(struct fd_batch *batch);
++struct fd_ringbuffer *fd_batch_get_binning(struct fd_batch *batch);
++void fd_batch_ensure_query_buf(struct fd_context *ctx, struct fd_batch *batch);
+ 
+ struct fd_batch_subpass *fd_batch_create_subpass(struct fd_batch *batch) assert_dt;
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_batch.c b/src/gallium/drivers/freedreno/freedreno_batch.c
+--- a/src/gallium/drivers/freedreno/freedreno_batch.c
++++ b/src/gallium/drivers/freedreno/freedreno_batch.c
+@@ -42,7 +42,14 @@
+ static struct fd_batch_subpass *
+ subpass_create(struct fd_batch *batch)
+ {
+-   struct fd_batch_subpass *subpass = CALLOC_STRUCT(fd_batch_subpass);
++   struct fd_batch_subpass *subpass;
++   if (batch->cached_subpass) {
++      subpass = batch->cached_subpass;
++      batch->cached_subpass = NULL;
++      memset(subpass, 0, sizeof(*subpass));
++   } else {
++      subpass = CALLOC_STRUCT(fd_batch_subpass);
++   }
+ 
+    subpass->draw = alloc_ring(batch, 0x100000, 0);
+ 
+@@ -59,7 +66,7 @@
+ }
+ 
+ static void
+-subpass_destroy(struct fd_batch_subpass *subpass)
++subpass_destroy(struct fd_batch *batch, struct fd_batch_subpass *subpass)
+ {
+    fd_ringbuffer_del(subpass->draw);
+    if (subpass->subpass_clears)
+@@ -67,25 +74,87 @@
+    list_del(&subpass->node);
+    if (subpass->lrz)
+       fd_bo_del(subpass->lrz);
+-   free(subpass);
++   if (!batch->cached_subpass)
++      batch->cached_subpass = subpass;
++   else
++      free(subpass);
++}
++
++struct fd_ringbuffer *
++fd_batch_get_binning(struct fd_batch *batch)
++{
++   if (!batch->binning)
++      batch->binning = alloc_ring(batch, 0x100000, 0);
++   return batch->binning;
++}
++
++void
++fd_batch_free_pooled(struct fd_batch *batch)
++{
++   if (batch->resources)
++      _mesa_set_destroy(batch->resources, NULL);
++   util_dynarray_fini(&batch->draw_patches);
++   util_dynarray_fini(&batch->fb_read_patches);
++   util_dynarray_fini(&batch->shader_patches);
++   util_dynarray_fini(&batch->gmem_patches);
++   util_dynarray_fini(&batch->rbrc_patches);
++   util_dynarray_fini(&batch->samples);
++   free(batch->cached_subpass);
++   free(batch);
+ }
+ 
+ struct fd_batch *
+ fd_batch_create(struct fd_context *ctx, bool nondraw)
+ {
+-   struct fd_batch *batch = CALLOC_STRUCT(fd_batch);
++   struct fd_batch_cache *cache = &ctx->screen->batch_cache;
++   struct fd_batch *batch = NULL;
++   bool recycled = false;
++
++   if (cache->free_batch_count > 0) {
++      batch = list_first_entry(&cache->free_batches, struct fd_batch, pool_node);
++      list_del(&batch->pool_node);
++      cache->free_batch_count--;
++      recycled = true;
++   } else {
++      batch = CALLOC_STRUCT(fd_batch);
++   }
+ 
+    if (!batch)
+       return NULL;
+ 
++   if (recycled) {
++      struct set *saved_resources = batch->resources;
++      struct util_dynarray saved_draw_patches = batch->draw_patches;
++      struct util_dynarray saved_fb_read_patches = batch->fb_read_patches;
++      struct util_dynarray saved_rbrc_patches = batch->rbrc_patches;
++      struct util_dynarray saved_samples = batch->samples;
++      struct fd_batch_subpass *saved_subpass = batch->cached_subpass;
++
++      memset(batch, 0, sizeof(*batch));
++
++      saved_draw_patches.size = 0;
++      saved_fb_read_patches.size = 0;
++      saved_rbrc_patches.size = 0;
++      saved_samples.size = 0;
++
++      batch->resources = saved_resources;
++      batch->draw_patches = saved_draw_patches;
++      batch->fb_read_patches = saved_fb_read_patches;
++      batch->rbrc_patches = saved_rbrc_patches;
++      batch->samples = saved_samples;
++      batch->cached_subpass = saved_subpass;
++   }
++
+    DBG("%p", batch);
+ 
+    pipe_reference_init(&batch->reference, 1);
+    batch->ctx = ctx;
+    batch->nondraw = nondraw;
+ 
+-   batch->resources =
+-      _mesa_set_create(NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
++   if (!batch->resources) {
++      batch->resources =
++         _mesa_set_create(NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
++   }
+ 
+    list_inithead(&batch->subpasses);
+ 
+@@ -95,8 +164,10 @@
+    } else {
+       batch->gmem = alloc_ring(batch, 0x100000, FD_RINGBUFFER_PRIMARY);
+ 
+-      /* a6xx+ re-uses draw rb for both draw and binning pass: */
+-      if (ctx->screen->gen < 6) {
++      /* a6xx+ re-uses draw rb for both draw and binning pass;
++       * a3xx allocates batch->binning lazily in fd_batch_get_binning()
++       * so 2-bin FBOs (e.g. 480x272) never allocate a discarded binning ring. */
++      if (ctx->screen->gen < 6 && ctx->screen->gen != 3) {
+          batch->binning = alloc_ring(batch, 0x100000, 0);
+       }
+    }
+@@ -112,27 +183,36 @@
+ 
+    /* Work around problems on earlier gens with submit merging, etc,
+     * by always creating a fence to request that the submit is flushed
+-    * immediately:
++    * immediately (opt-in lazy via QFD_BATCH_FENCE_LAZY=1 for A/B testing):
+     */
+-   if (ctx->screen->gen < 6)
+-      batch->fence = fd_pipe_fence_create(batch);
++   if (ctx->screen->gen < 6) {
++      static int lazy_fence = -1;
++      if (unlikely(lazy_fence < 0)) {
++         const char *env = getenv("QFD_BATCH_FENCE_LAZY");
++         lazy_fence = (env && strcmp(env, "1") == 0) ? 1 : 0;
++      }
++      if (!lazy_fence)
++         batch->fence = fd_pipe_fence_create(batch);
++   }
+ 
+    fd_reset_wfi(batch);
+ 
+-   batch->draw_patches = UTIL_DYNARRAY_INIT;
+-   batch->fb_read_patches = UTIL_DYNARRAY_INIT;
++   if (!recycled) {
++      batch->draw_patches = UTIL_DYNARRAY_INIT;
++      batch->fb_read_patches = UTIL_DYNARRAY_INIT;
++
++      if (is_a2xx(ctx->screen)) {
++         batch->shader_patches = UTIL_DYNARRAY_INIT;
++         batch->gmem_patches = UTIL_DYNARRAY_INIT;
++      }
+ 
+-   if (is_a2xx(ctx->screen)) {
+-      batch->shader_patches = UTIL_DYNARRAY_INIT;
+-      batch->gmem_patches = UTIL_DYNARRAY_INIT;
+-   }
++      if (is_a3xx(ctx->screen)) {
++         batch->rbrc_patches = UTIL_DYNARRAY_INIT;
++      }
+ 
+-   if (is_a3xx(ctx->screen)) {
+-      batch->rbrc_patches = UTIL_DYNARRAY_INIT;
++      batch->samples = UTIL_DYNARRAY_INIT;
+    }
+ 
+-   batch->samples = UTIL_DYNARRAY_INIT;
+-
+    u_trace_init(&batch->trace, &ctx->trace_context);
+    batch->last_timestamp_cmd = NULL;
+ 
+@@ -169,7 +249,7 @@
+       return;
+ 
+    foreach_subpass_safe (subpass, batch) {
+-      subpass_destroy(subpass);
++      subpass_destroy(batch, subpass);
+    }
+ 
+    fd_ringbuffer_del(batch->draw);
+@@ -245,20 +325,24 @@
+ {
+    fd_screen_assert_locked(batch->ctx->screen);
+ 
++   if (batch->resources->entries == 0)
++      return;
++
+    set_foreach (batch->resources, entry) {
+       struct fd_resource *rsc = (struct fd_resource *)entry->key;
+-      _mesa_set_remove(batch->resources, entry);
+       assert(rsc->track->batch_mask & (1 << batch->idx));
+       rsc->track->batch_mask &= ~(1 << batch->idx);
+       if (rsc->track->write_batch == batch)
+          fd_batch_reference_locked(&rsc->track->write_batch, NULL);
+    }
++   _mesa_set_clear(batch->resources, NULL);
+ }
+ 
+ void
+ __fd_batch_destroy_locked(struct fd_batch *batch)
+ {
+    struct fd_context *ctx = batch->ctx;
++   struct fd_batch_cache *cache = &ctx->screen->batch_cache;
+ 
+    DBG("%p", batch);
+ 
+@@ -268,7 +352,6 @@
+ 
+    batch_reset_resources(batch);
+    assert(batch->resources->entries == 0);
+-   _mesa_set_destroy(batch->resources, NULL);
+ 
+    fd_screen_unlock(ctx->screen);
+    batch_reset_dependencies(batch);
+@@ -289,29 +372,26 @@
+ 
+    cleanup_submit(batch);
+ 
+-   util_dynarray_fini(&batch->draw_patches);
+-   util_dynarray_fini(&(batch->fb_read_patches));
+-
+-   if (is_a2xx(batch->ctx->screen)) {
+-      util_dynarray_fini(&batch->shader_patches);
+-      util_dynarray_fini(&batch->gmem_patches);
+-   }
+-
+-   if (is_a3xx(batch->ctx->screen))
+-      util_dynarray_fini(&batch->rbrc_patches);
+-
+    while (batch->samples.size > 0) {
+       struct fd_hw_sample *samp =
+          util_dynarray_pop(&batch->samples, struct fd_hw_sample *);
+       fd_hw_sample_reference(batch->ctx, &samp, NULL);
+    }
+-   util_dynarray_fini(&batch->samples);
+ 
+    u_trace_fini(&batch->trace);
+ 
+    free(batch->key);
+-   free(batch);
++   batch->key = NULL;
++
+    fd_screen_lock(ctx->screen);
++
++   if (!is_a2xx(ctx->screen) && cache->free_batch_count < 16) {
++      list_add(&batch->pool_node, &cache->free_batches);
++      cache->free_batch_count++;
++      return;
++   }
++
++   fd_batch_free_pooled(batch);
+ }
+ 
+ void
+diff --git a/src/gallium/drivers/freedreno/freedreno_batch_cache.h b/src/gallium/drivers/freedreno/freedreno_batch_cache.h
+--- a/src/gallium/drivers/freedreno/freedreno_batch_cache.h
++++ b/src/gallium/drivers/freedreno/freedreno_batch_cache.h
+@@ -36,6 +36,11 @@
+     */
+    struct fd_batch *batches[32];
+    uint32_t batch_mask;
++
++   /* Recycled fd_batch pool (protected by fd_screen_lock): keeps
++    * batch->resources set, dynarrays, and cached subpass warm across frames. */
++   struct list_head free_batches;
++   unsigned free_batch_count;
+ };
+ 
+ /* note: if batches get unref'd in the body of the loop, they are removed
+diff --git a/src/gallium/drivers/freedreno/freedreno_batch_cache.c b/src/gallium/drivers/freedreno/freedreno_batch_cache.c
+--- a/src/gallium/drivers/freedreno/freedreno_batch_cache.c
++++ b/src/gallium/drivers/freedreno/freedreno_batch_cache.c
+@@ -75,14 +75,6 @@
+    } surf[0];
+ };
+ 
+-static struct fd_batch_key *
+-key_alloc(unsigned num_surfs)
+-{
+-   struct fd_batch_key *key = CALLOC_VARIANT_LENGTH_STRUCT(
+-      fd_batch_key, sizeof(key->surf[0]) * num_surfs);
+-   return key;
+-}
+-
+ uint32_t
+ fd_batch_key_hash(const void *_key)
+ {
+@@ -117,11 +109,19 @@
+ {
+    cache->ht =
+       _mesa_hash_table_create(NULL, fd_batch_key_hash, fd_batch_key_equals);
++   list_inithead(&cache->free_batches);
++   cache->free_batch_count = 0;
+ }
+ 
+ void
+ fd_bc_fini(struct fd_batch_cache *cache)
+ {
++   list_for_each_entry_safe (struct fd_batch, batch, &cache->free_batches,
++                             pool_node) {
++      list_del(&batch->pool_node);
++      fd_batch_free_pooled(batch);
++   }
++   cache->free_batch_count = 0;
+    _mesa_hash_table_destroy(cache->ht, NULL);
+ }
+ 
+@@ -444,8 +444,8 @@
+    return batch;
+ }
+ 
+-static void
+-alloc_query_buf(struct fd_context *ctx, struct fd_batch *batch)
++void
++fd_batch_ensure_query_buf(struct fd_context *ctx, struct fd_batch *batch)
+ {
+    if (batch->query_buf)
+       return;
+@@ -472,6 +472,13 @@
+    batch->query_buf = pscreen->resource_create(pscreen, &templ);
+ }
+ 
++static inline void
++alloc_query_buf(struct fd_context *ctx, struct fd_batch *batch)
++{
++   if (unlikely(!list_is_empty(&ctx->hw_active_queries)))
++      fd_batch_ensure_query_buf(ctx, batch);
++}
++
+ struct fd_batch *
+ fd_bc_alloc_batch(struct fd_context *ctx, bool nondraw)
+ {
+@@ -500,16 +507,15 @@
+ }
+ 
+ static struct fd_batch *
+-batch_from_key(struct fd_context *ctx, struct fd_batch_key *key) assert_dt
++batch_from_key(struct fd_context *ctx, const struct fd_batch_key *stack_key) assert_dt
+ {
+    struct fd_batch_cache *cache = &ctx->screen->batch_cache;
+    struct fd_batch *batch = NULL;
+-   uint32_t hash = fd_batch_key_hash(key);
++   uint32_t hash = fd_batch_key_hash(stack_key);
+    struct hash_entry *entry =
+-      _mesa_hash_table_search_pre_hashed(cache->ht, hash, key);
++      _mesa_hash_table_search_pre_hashed(cache->ht, hash, stack_key);
+ 
+    if (entry) {
+-      free(key);
+       fd_batch_reference_locked(&batch, (struct fd_batch *)entry->data);
+       assert(!batch->flushed);
+       return batch;
+@@ -517,14 +523,14 @@
+ 
+    batch = alloc_batch_locked(cache, ctx, false);
+ #if MESA_DEBUG
+-   DBG("%p: hash=0x%08x, %ux%u, %u layers, %u samples", batch, hash, key->width,
+-       key->height, key->layers, key->samples);
+-   for (unsigned idx = 0; idx < key->num_surfs; idx++) {
++   DBG("%p: hash=0x%08x, %ux%u, %u layers, %u samples", batch, hash, stack_key->width,
++       stack_key->height, stack_key->layers, stack_key->samples);
++   for (unsigned idx = 0; idx < stack_key->num_surfs; idx++) {
+       DBG("%p:  surf[%u]: %p (%s) (%u,%u,%u)", batch,
+-          key->surf[idx].pos, key->surf[idx].texture,
+-          util_format_name(key->surf[idx].format),
+-          key->surf[idx].first_layer, key->surf[idx].last_layer,
+-          key->surf[idx].level);
++          stack_key->surf[idx].pos, stack_key->surf[idx].texture,
++          util_format_name(stack_key->surf[idx].format),
++          stack_key->surf[idx].first_layer, stack_key->surf[idx].last_layer,
++          stack_key->surf[idx].level);
+    }
+ #endif
+    if (!batch)
+@@ -538,6 +544,11 @@
+    batch->max_scissor.maxx = 0;
+    batch->max_scissor.maxy = 0;
+ 
++   size_t key_sz = sizeof(struct fd_batch_key) +
++                   sizeof(stack_key->surf[0]) * stack_key->num_surfs;
++   struct fd_batch_key *key = malloc(key_sz);
++   memcpy(key, stack_key, key_sz);
++
+    _mesa_hash_table_insert_pre_hashed(cache->ht, hash, key, batch);
+    batch->key = key;
+    batch->hash = hash;
+@@ -567,8 +578,14 @@
+ fd_batch_from_fb(struct fd_context *ctx,
+                  const struct pipe_framebuffer_state *pfb)
+ {
+-   unsigned idx = 0, n = pfb->nr_cbufs + (pfb->zsbuf.texture ? 1 : 0);
+-   struct fd_batch_key *key = key_alloc(n);
++   unsigned idx = 0;
++   union {
++      struct fd_batch_key key;
++      uint8_t buf[sizeof(struct fd_batch_key) +
++                  (PIPE_MAX_COLOR_BUFS + 1) * sizeof(((struct fd_batch_key *)0)->surf[0])];
++   } stack_storage;
++   struct fd_batch_key *key = &stack_storage.key;
++   memset(key, 0, offsetof(struct fd_batch_key, surf[0]));
+ 
+    key->width = pfb->width;
+    key->height = pfb->height;
+@@ -576,12 +593,17 @@
+    key->samples = util_framebuffer_get_num_samples(pfb);
+    key->ctx_seqno = ctx->seqno;
+ 
+-   if (pfb->zsbuf.texture)
++   if (pfb->zsbuf.texture) {
++      memset(&key->surf[idx], 0, sizeof(key->surf[0]));
+       key_surf(key, idx++, 0, &pfb->zsbuf);
++   }
+ 
+-   for (unsigned i = 0; i < pfb->nr_cbufs; i++)
+-      if (pfb->cbufs[i].texture)
++   for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
++      if (pfb->cbufs[i].texture) {
++         memset(&key->surf[idx], 0, sizeof(key->surf[0]));
+          key_surf(key, idx++, i + 1, &pfb->cbufs[i]);
++      }
++   }
+ 
+    key->num_surfs = idx;
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_query_hw.c b/src/gallium/drivers/freedreno/freedreno_query_hw.c
+--- a/src/gallium/drivers/freedreno/freedreno_query_hw.c
++++ b/src/gallium/drivers/freedreno/freedreno_query_hw.c
+@@ -281,6 +281,8 @@
+    samp->tile_stride = 0;
+    batch->next_sample_offset += size;
+ 
++   if (!batch->query_buf)
++      fd_batch_ensure_query_buf(batch->ctx, batch);
+    pipe_resource_reference(&samp->prsc, batch->query_buf);
+ 
+    return samp;
+diff --git a/src/gallium/drivers/freedreno/freedreno_texture.c b/src/gallium/drivers/freedreno/freedreno_texture.c
+--- a/src/gallium/drivers/freedreno/freedreno_texture.c
++++ b/src/gallium/drivers/freedreno/freedreno_texture.c
+@@ -36,19 +36,29 @@
+ {
+    struct fd_context *ctx = fd_context(pctx);
+    struct fd_texture_stateobj *tex = &ctx->tex[shader];
++   bool changed = false;
+ 
+    for (unsigned i = 0; i < nr; i++) {
+       unsigned p = i + start;
+-      tex->samplers[p] = hwcso ? hwcso[i] : NULL;
+-      if (tex->samplers[p])
++      void *s = hwcso ? hwcso[i] : NULL;
++      if (tex->samplers[p] != s) {
++         tex->samplers[p] = s;
++         changed = true;
++      }
++      if (s)
+          tex->valid_samplers |= (1 << p);
+       else
+          tex->valid_samplers &= ~(1 << p);
+    }
+ 
+-   tex->num_samplers = util_last_bit(tex->valid_samplers);
++   unsigned new_num = util_last_bit(tex->valid_samplers);
++   if (new_num != tex->num_samplers) {
++      tex->num_samplers = new_num;
++      changed = true;
++   }
+ 
+-   fd_context_dirty_shader(ctx, shader, FD_DIRTY_SHADER_TEX);
++   if (changed)
++      fd_context_dirty_shader(ctx, shader, FD_DIRTY_SHADER_TEX);
+ }
+ 
+ void
+@@ -60,12 +70,16 @@
+    struct fd_context *ctx = fd_context(pctx);
+    struct fd_texture_stateobj *tex = &ctx->tex[shader];
+    unsigned i;
++   bool changed = false;
+ 
+    for (i = 0; i < nr; i++) {
+       struct pipe_sampler_view *view = views ? views[i] : NULL;
+       unsigned p = i + start;
+ 
+-      pipe_sampler_view_reference(&tex->textures[p], view);
++      if (tex->textures[p] != view) {
++         pipe_sampler_view_reference(&tex->textures[p], view);
++         changed = true;
++      }
+ 
+       if (tex->textures[p]) {
+          fd_resource_set_usage(tex->textures[p]->texture, FD_DIRTY_TEX);
+@@ -78,13 +92,21 @@
+    }
+    for (; i < nr + unbind_num_trailing_slots; i++) {
+       unsigned p = i + start;
+-      pipe_sampler_view_reference(&tex->textures[p], NULL);
++      if (tex->textures[p]) {
++         pipe_sampler_view_reference(&tex->textures[p], NULL);
++         changed = true;
++      }
+       tex->valid_textures &= ~(1 << p);
+    }
+ 
+-   tex->num_textures = util_last_bit(tex->valid_textures);
++   unsigned new_num = util_last_bit(tex->valid_textures);
++   if (new_num != tex->num_textures) {
++      tex->num_textures = new_num;
++      changed = true;
++   }
+ 
+-   fd_context_dirty_shader(ctx, shader, FD_DIRTY_SHADER_TEX);
++   if (changed)
++      fd_context_dirty_shader(ctx, shader, FD_DIRTY_SHADER_TEX);
+ }
+ 
+ void
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_context.h b/src/gallium/drivers/freedreno/a3xx/fd3_context.h
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_context.h
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_context.h
+@@ -34,6 +34,11 @@
+    uint32_t rb_mrt_blend_control[4];
+    bool need_postdraw_hlsq_clear;
+    uint32_t hlsq_ctrl0_base;
++   bool has_samplers[2];
++   unsigned num_samplers[2];
++   uint32_t texsamp0[2][16];
++   uint32_t texsamp1[2][16];
++   bool samplers_need_border[2];
+ };
+ 
+ struct fd3_context {
+@@ -86,6 +91,8 @@
+       c->has_mrt_blend[2] = false;
+       c->has_mrt_blend[3] = false;
+       c->need_postdraw_hlsq_clear = false;
++      c->has_samplers[0] = false;
++      c->has_samplers[1] = false;
+    }
+    return c;
+ }
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_draw.c b/src/gallium/drivers/freedreno/a3xx/fd3_draw.c
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_draw.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_draw.c
+@@ -263,7 +263,7 @@
+       emit.dirty = dirty & ~(FD_DIRTY_BLEND);
+       emit.vs = NULL; /* we changed key so need to refetch vs */
+       emit.fs = NULL;
+-      draw_impl(ctx, ctx->batch->binning, &emit, index_offset);
++      draw_impl(ctx, fd_batch_get_binning(ctx->batch), &emit, index_offset);
+    }
+ 
+    if (dirty || ctx->dirty_shader[MESA_SHADER_VERTEX] ||
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_emit.c b/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
+@@ -132,7 +132,8 @@
+ 
+ static void
+ emit_textures(struct fd_context *ctx, struct fd_ringbuffer *ring,
+-              enum adreno_state_block sb, struct fd_texture_stateobj *tex)
++              enum adreno_state_block sb, struct fd_texture_stateobj *tex,
++              bool binning_pass)
+ {
+    static const unsigned tex_off[] = {
+       [SB_VERT_TEX] = VERT_TEX_OFF,
+@@ -151,24 +152,54 @@
+    unsigned i, j;
+ 
+    if (tex->num_samplers > 0) {
+-      /* output sampler state: */
+-      OUT_PKT3(ring, CP_LOAD_STATE, 2 + (2 * tex->num_samplers));
+-      OUT_RING(ring, CP_LOAD_STATE_0_DST_OFF(tex_off[sb]) |
+-                        CP_LOAD_STATE_0_STATE_SRC(SS_DIRECT) |
+-                        CP_LOAD_STATE_0_STATE_BLOCK(sb) |
+-                        CP_LOAD_STATE_0_NUM_UNIT(tex->num_samplers));
+-      OUT_RING(ring, CP_LOAD_STATE_1_STATE_TYPE(ST_SHADER) |
+-                        CP_LOAD_STATE_1_EXT_SRC_ADDR(0));
+-      for (i = 0; i < tex->num_samplers; i++) {
+-         static const struct fd3_sampler_stateobj dummy_sampler = {};
+-         const struct fd3_sampler_stateobj *sampler =
+-            tex->samplers[i] ? fd3_sampler_stateobj(tex->samplers[i])
+-                             : &dummy_sampler;
+-
+-         OUT_RING(ring, sampler->texsamp0);
+-         OUT_RING(ring, sampler->texsamp1);
+-
+-         needs_border |= sampler->needs_border;
++      struct fd3_ring_reg_cache *rc =
++         fd3_get_ring_reg_cache(fd3_ctx, ctx->batch->seqno, ring, binning_pass);
++      unsigned slot = (sb == SB_FRAG_TEX) ? 1 : 0;
++      bool same_samplers = rc->has_samplers[slot] &&
++                           rc->num_samplers[slot] == tex->num_samplers &&
++                           tex->num_samplers <= 16;
++      if (same_samplers) {
++         for (i = 0; i < tex->num_samplers; i++) {
++            static const struct fd3_sampler_stateobj dummy_sampler = {};
++            const struct fd3_sampler_stateobj *sampler =
++               tex->samplers[i] ? fd3_sampler_stateobj(tex->samplers[i])
++                                : &dummy_sampler;
++            if (rc->texsamp0[slot][i] != sampler->texsamp0 ||
++                rc->texsamp1[slot][i] != sampler->texsamp1) {
++               same_samplers = false;
++               break;
++            }
++         }
++      }
++      if (same_samplers) {
++         needs_border = rc->samplers_need_border[slot];
++      } else {
++         /* output sampler state: */
++         OUT_PKT3(ring, CP_LOAD_STATE, 2 + (2 * tex->num_samplers));
++         OUT_RING(ring, CP_LOAD_STATE_0_DST_OFF(tex_off[sb]) |
++                           CP_LOAD_STATE_0_STATE_SRC(SS_DIRECT) |
++                           CP_LOAD_STATE_0_STATE_BLOCK(sb) |
++                           CP_LOAD_STATE_0_NUM_UNIT(tex->num_samplers));
++         OUT_RING(ring, CP_LOAD_STATE_1_STATE_TYPE(ST_SHADER) |
++                           CP_LOAD_STATE_1_EXT_SRC_ADDR(0));
++         for (i = 0; i < tex->num_samplers; i++) {
++            static const struct fd3_sampler_stateobj dummy_sampler = {};
++            const struct fd3_sampler_stateobj *sampler =
++               tex->samplers[i] ? fd3_sampler_stateobj(tex->samplers[i])
++                                : &dummy_sampler;
++
++            OUT_RING(ring, sampler->texsamp0);
++            OUT_RING(ring, sampler->texsamp1);
++
++            if (i < 16) {
++               rc->texsamp0[slot][i] = sampler->texsamp0;
++               rc->texsamp1[slot][i] = sampler->texsamp1;
++            }
++            needs_border |= sampler->needs_border;
++         }
++         rc->has_samplers[slot] = (tex->num_samplers <= 16);
++         rc->num_samplers[slot] = tex->num_samplers;
++         rc->samplers_need_border[slot] = needs_border;
+       }
+    }
+ 
+@@ -945,11 +976,13 @@
+       fd_wfi(ctx->batch, ring);
+ 
+    if (ctx->dirty_shader[MESA_SHADER_VERTEX] & FD_DIRTY_SHADER_TEX)
+-      emit_textures(ctx, ring, SB_VERT_TEX, &ctx->tex[MESA_SHADER_VERTEX]);
++      emit_textures(ctx, ring, SB_VERT_TEX, &ctx->tex[MESA_SHADER_VERTEX],
++                    emit->binning_pass);
+ 
+    if (!emit->binning_pass &&
+        (ctx->dirty_shader[MESA_SHADER_FRAGMENT] & FD_DIRTY_SHADER_TEX))
+-      emit_textures(ctx, ring, SB_FRAG_TEX, &ctx->tex[MESA_SHADER_FRAGMENT]);
++      emit_textures(ctx, ring, SB_FRAG_TEX, &ctx->tex[MESA_SHADER_FRAGMENT],
++                    false);
+ }
+ 
+ /* emit setup at begin of new cmdstream buffer (don't rely on previous
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c b/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c
+@@ -149,7 +149,7 @@
+    if ((gmem->maxpw > 15) || (gmem->maxph > 15))
+       return false;
+ 
+-   if (fd_ringbuffer_empty(batch->binning))
++   if (!batch->binning || fd_ringbuffer_empty(batch->binning))
+       return false;
+ 
+    return fd_binning_enabled && ((gmem->nbins_x * gmem->nbins_y) > 2);
+diff --git a/src/mesa/main/glthread.h b/src/mesa/main/glthread.h
+--- a/src/mesa/main/glthread.h
++++ b/src/mesa/main/glthread.h
+@@ -33,7 +33,11 @@
+  *   chance of experiencing CPU cache thrashing
+  * but it should be high enough so that u_queue overhead remains negligible.
+  */
++#ifdef __QNXNTO__
++#define MARSHAL_MAX_CMD_BUFFER_SIZE (32 * 1024)
++#else
+ #define MARSHAL_MAX_CMD_BUFFER_SIZE (8 * 1024)
++#endif
+ 
+ /* We need to leave 1 slot at the end to insert the END marker for unmarshal
+  * calls that look ahead to know where the batch ends.
+@@ -46,7 +50,11 @@
+  * waiting batches. There must be at least 1 slot for a waiting batch,
+  * so the minimum number of batches is 3.
+  */
++#ifdef __QNXNTO__
++#define MARSHAL_MAX_BATCHES 16
++#else
+ #define MARSHAL_MAX_BATCHES 8
++#endif
+ 
+ /* Special value for glEnableClientState(GL_PRIMITIVE_RESTART_NV). */
+ #define VERT_ATTRIB_PRIMITIVE_RESTART_NV -1

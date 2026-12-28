@@ -1,0 +1,432 @@
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_context.h b/src/gallium/drivers/freedreno/a3xx/fd3_context.h
+index ba8018ae6ae..3ca68b5bcfc 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_context.h
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_context.h
+@@ -39,6 +39,14 @@ struct fd3_ring_reg_cache {
+    uint32_t texsamp0[2][16];
+    uint32_t texsamp1[2][16];
+    bool samplers_need_border[2];
++   bool has_prog;
++   const struct ir3_shader_variant *prog_vp;
++   const struct ir3_shader_variant *prog_fp;
++   int prog_nr_cbufs;
++   uint32_t prog_mrt_sig;
++   bool prog_rasterflat;
++   uint32_t prog_sprite_coord_enable;
++   bool prog_sprite_coord_mode;
+ };
+ 
+ struct fd3_context {
+@@ -93,6 +101,7 @@ fd3_get_ring_reg_cache(struct fd3_context *fd3_ctx, unsigned batch_seqno,
+       c->need_postdraw_hlsq_clear = false;
+       c->has_samplers[0] = false;
+       c->has_samplers[1] = false;
++      c->has_prog = false;
+    }
+    return c;
+ }
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_emit.c b/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
+index 6f9ffa86c33..81a023226b3 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
+@@ -133,7 +133,7 @@ emit_const_ptrs(struct fd_ringbuffer *ring, const struct ir3_shader_variant *v,
+ static void
+ emit_textures(struct fd_context *ctx, struct fd_ringbuffer *ring,
+               enum adreno_state_block sb, struct fd_texture_stateobj *tex,
+-              bool binning_pass)
++              bool binning_pass, uint8_t tex_sub)
+ {
+    static const unsigned tex_off[] = {
+       [SB_VERT_TEX] = VERT_TEX_OFF,
+@@ -147,14 +147,24 @@ emit_textures(struct fd_context *ctx, struct fd_ringbuffer *ring,
+       [SB_VERT_TEX] = REG_A3XX_TPL1_TP_VS_BORDER_COLOR_BASE_ADDR,
+       [SB_FRAG_TEX] = REG_A3XX_TPL1_TP_FS_BORDER_COLOR_BASE_ADDR,
+    };
++   static int split_tex_dirty = -1;
++   if (unlikely(split_tex_dirty < 0)) {
++      const char *env = getenv("QFD_SPLIT_TEX_DIRTY");
++      split_tex_dirty = (!env || strcmp(env, "0") != 0) ? 1 : 0;
++   }
+    struct fd3_context *fd3_ctx = fd3_context(ctx);
++   struct fd3_ring_reg_cache *rc =
++      fd3_get_ring_reg_cache(fd3_ctx, ctx->batch->seqno, ring, binning_pass);
++   unsigned slot = (sb == SB_FRAG_TEX) ? 1 : 0;
++   bool emit_samplers = !split_tex_dirty || !tex_sub ||
++                        (tex_sub & FD_TEX_SUB_SAMPLER) ||
++                        !rc->has_samplers[slot];
++   bool emit_views = !split_tex_dirty || !tex_sub ||
++                     (tex_sub & FD_TEX_SUB_VIEW);
+    bool needs_border = false;
+    unsigned i, j;
+ 
+-   if (tex->num_samplers > 0) {
+-      struct fd3_ring_reg_cache *rc =
+-         fd3_get_ring_reg_cache(fd3_ctx, ctx->batch->seqno, ring, binning_pass);
+-      unsigned slot = (sb == SB_FRAG_TEX) ? 1 : 0;
++   if (emit_samplers && tex->num_samplers > 0) {
+       bool same_samplers = rc->has_samplers[slot] &&
+                            rc->num_samplers[slot] == tex->num_samplers &&
+                            tex->num_samplers <= 16;
+@@ -203,7 +213,7 @@ emit_textures(struct fd_context *ctx, struct fd_ringbuffer *ring,
+       }
+    }
+ 
+-   if (tex->num_textures > 0) {
++   if (emit_views && tex->num_textures > 0) {
+       /* emit texture state: */
+       OUT_PKT3(ring, CP_LOAD_STATE, 2 + (4 * tex->num_textures));
+       OUT_RING(ring, CP_LOAD_STATE_0_DST_OFF(tex_off[sb]) |
+@@ -474,6 +484,11 @@ fd3_emit_vertex_bufs(struct fd_ringbuffer *ring, struct fd3_emit *emit)
+       }
+    }
+ 
++   uint32_t fetch0[16];
++   struct fd_bo *fetch_bo[16];
++   uint32_t fetch_off[16];
++   uint32_t decode[16];
++
+    for (i = 0, j = 0; i <= last; i++) {
+       assert(!vp->inputs[i].sysval);
+       if (vp->inputs[i].compmask) {
+@@ -491,21 +506,19 @@ fd3_emit_vertex_bufs(struct fd_ringbuffer *ring, struct fd3_emit *emit)
+          uint32_t fs = util_format_get_blocksize(pfmt);
+ 
+          assert(fmt != VFMT_NONE);
+-
+-         OUT_PKT0(ring, REG_A3XX_VFD_FETCH(j), 2);
+-         OUT_RING(ring, A3XX_VFD_FETCH_INSTR_0_FETCHSIZE(fs - 1) |
+-                           A3XX_VFD_FETCH_INSTR_0_BUFSTRIDE(elem->src_stride) |
+-                           COND(switchnext, A3XX_VFD_FETCH_INSTR_0_SWITCHNEXT) |
+-                           A3XX_VFD_FETCH_INSTR_0_INDEXCODE(j) |
+-                           COND(elem->instance_divisor,
+-                                A3XX_VFD_FETCH_INSTR_0_INSTANCED) |
+-                           A3XX_VFD_FETCH_INSTR_0_STEPRATE(
+-                              MAX2(1, elem->instance_divisor)));
+-         OUT_RELOC(ring, rsc->bo, off, 0, 0);
+-
+-         OUT_PKT0(ring, REG_A3XX_VFD_DECODE_INSTR(j), 1);
+-         OUT_RING(ring,
+-                  A3XX_VFD_DECODE_INSTR_CONSTFILL |
++         assert(j < 16);
++
++         fetch0[j] = A3XX_VFD_FETCH_INSTR_0_FETCHSIZE(fs - 1) |
++                     A3XX_VFD_FETCH_INSTR_0_BUFSTRIDE(elem->src_stride) |
++                     COND(switchnext, A3XX_VFD_FETCH_INSTR_0_SWITCHNEXT) |
++                     A3XX_VFD_FETCH_INSTR_0_INDEXCODE(j) |
++                     COND(elem->instance_divisor,
++                          A3XX_VFD_FETCH_INSTR_0_INSTANCED) |
++                     A3XX_VFD_FETCH_INSTR_0_STEPRATE(
++                        MAX2(1, elem->instance_divisor));
++         fetch_bo[j] = rsc->bo;
++         fetch_off[j] = off;
++         decode[j] = A3XX_VFD_DECODE_INSTR_CONSTFILL |
+                      A3XX_VFD_DECODE_INSTR_WRITEMASK(vp->inputs[i].compmask) |
+                      A3XX_VFD_DECODE_INSTR_FORMAT(fmt) |
+                      A3XX_VFD_DECODE_INSTR_SWAP(fd3_pipe2swap(pfmt)) |
+@@ -513,13 +526,25 @@ fd3_emit_vertex_bufs(struct fd_ringbuffer *ring, struct fd3_emit *emit)
+                      A3XX_VFD_DECODE_INSTR_SHIFTCNT(fs) |
+                      A3XX_VFD_DECODE_INSTR_LASTCOMPVALID |
+                      COND(isint, A3XX_VFD_DECODE_INSTR_INT) |
+-                     COND(switchnext, A3XX_VFD_DECODE_INSTR_SWITCHNEXT));
++                     COND(switchnext, A3XX_VFD_DECODE_INSTR_SWITCHNEXT);
+ 
+          total_in += util_bitcount(vp->inputs[i].compmask);
+          j++;
+       }
+    }
+ 
++   if (j > 0) {
++      OUT_PKT0(ring, REG_A3XX_VFD_FETCH(0), 2 * j);
++      for (i = 0; i < j; i++) {
++         OUT_RING(ring, fetch0[i]);
++         OUT_RELOC(ring, fetch_bo[i], fetch_off[i], 0, 0);
++      }
++
++      OUT_PKT0(ring, REG_A3XX_VFD_DECODE_INSTR(0), j);
++      for (i = 0; i < j; i++)
++         OUT_RING(ring, decode[i]);
++   }
++
+    /* hw doesn't like to be configured for zero vbo's, it seems: */
+    if (last < 0) {
+       /* just recycle the shader bo, we just need to point to *something*
+@@ -883,20 +908,60 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+       fd3_emit_z_clamp(ctx, ring);
+ 
+    emit->emitted_indirect = false;
++   bool emitted_prog = false;
+    if (dirty & (FD_DIRTY_PROG | FD_DIRTY_FRAMEBUFFER | FD_DIRTY_BLEND_DUAL)) {
++      static int skip_redundant_prog = -1;
++      if (unlikely(skip_redundant_prog < 0)) {
++         const char *env = getenv("QFD_SKIP_REDUNDANT_PROG");
++         skip_redundant_prog = (!env || strcmp(env, "0") != 0) ? 1 : 0;
++      }
++
+       struct pipe_framebuffer_state *pfb = &ctx->batch->framebuffer;
+       int nr_cbufs = pfb->nr_cbufs;
+       if (fd3_blend_stateobj(ctx->blend)->rb_render_control &
+           A3XX_RB_RENDER_CONTROL_DUAL_COLOR_IN_ENABLE)
+          nr_cbufs++;
+-      fd3_program_emit(ring, emit, nr_cbufs, pfb->cbufs);
++
++      /* fd3_program_emit() only depends on (vp, fp, nr_cbufs, MRT alpha/int
++       * format flags, rasterflat, sprite_coord_*), NOT FBO address or size. */
++      uint32_t mrt_sig = 0;
++      for (int i = 0; i < nr_cbufs && i < 4; i++) {
++         enum pipe_format fmt = pipe_surface_format(&pfb->cbufs[i]);
++         uint32_t bits = (util_format_is_alpha(fmt) ? 1u : 0u) |
++                         (util_format_is_pure_uint(fmt) ? 2u : 0u) |
++                         (util_format_is_pure_sint(fmt) ? 4u : 0u);
++         mrt_sig |= bits << (i * 3);
++      }
++
++      struct fd3_ring_reg_cache *rc =
++         fd3_get_ring_reg_cache(fd3_context(ctx), ctx->batch->seqno, ring,
++                                emit->binning_pass);
++      bool same_prog = skip_redundant_prog && rc->has_prog &&
++                       rc->prog_vp == vp && rc->prog_fp == fp &&
++                       rc->prog_nr_cbufs == nr_cbufs &&
++                       rc->prog_mrt_sig == mrt_sig &&
++                       rc->prog_rasterflat == emit->rasterflat &&
++                       rc->prog_sprite_coord_enable == emit->sprite_coord_enable &&
++                       rc->prog_sprite_coord_mode == emit->sprite_coord_mode;
++      if (!same_prog) {
++         fd3_program_emit(ring, emit, nr_cbufs, pfb->cbufs);
++         rc->has_prog = true;
++         rc->prog_vp = vp;
++         rc->prog_fp = fp;
++         rc->prog_nr_cbufs = nr_cbufs;
++         rc->prog_mrt_sig = mrt_sig;
++         rc->prog_rasterflat = emit->rasterflat;
++         rc->prog_sprite_coord_enable = emit->sprite_coord_enable;
++         rc->prog_sprite_coord_mode = emit->sprite_coord_mode;
++         emitted_prog = true;
++      }
+    }
+ 
+    /* Android V@127.0 never emits HLSQ_FLUSH (0x07) per draw on pure SS_DIRECT
+     * draws — only on SS_INDIRECT -> SS_DIRECT transitions.
+     * QFD_SKIP_HLSQ_FLUSH:
+     *   0 = legacy every-draw HLSQ_FLUSH
+-    *   1 = (default) skip on FD_DIRTY_CONST / driver params; keep on PROG/FB/BLEND_DUAL
++    *   1 = (default) skip on FD_DIRTY_CONST / driver params; keep on emitted program
+     *   2 = skip even on FD_DIRTY_PROG unless SS_INDIRECT was emitted
+     */
+    static int skip_hlsq_flush = -1;
+@@ -908,8 +973,7 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+    if (skip_hlsq_flush == 0) {
+       need_hlsq_flush = true;
+    } else if (skip_hlsq_flush == 1) {
+-      need_hlsq_flush = !!(dirty & (FD_DIRTY_PROG | FD_DIRTY_FRAMEBUFFER |
+-                                    FD_DIRTY_BLEND_DUAL));
++      need_hlsq_flush = emitted_prog;
+    } else {
+       need_hlsq_flush = emit->emitted_indirect;
+    }
+@@ -999,12 +1063,13 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+ 
+    if (ctx->dirty_shader[MESA_SHADER_VERTEX] & FD_DIRTY_SHADER_TEX)
+       emit_textures(ctx, ring, SB_VERT_TEX, &ctx->tex[MESA_SHADER_VERTEX],
+-                    emit->binning_pass);
++                    emit->binning_pass,
++                    ctx->dirty_tex_sub[MESA_SHADER_VERTEX]);
+ 
+    if (!emit->binning_pass &&
+        (ctx->dirty_shader[MESA_SHADER_FRAGMENT] & FD_DIRTY_SHADER_TEX))
+       emit_textures(ctx, ring, SB_FRAG_TEX, &ctx->tex[MESA_SHADER_FRAGMENT],
+-                    false);
++                    false, ctx->dirty_tex_sub[MESA_SHADER_FRAGMENT]);
+ }
+ 
+ /* emit setup at begin of new cmdstream buffer (don't rely on previous
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_program.c b/src/gallium/drivers/freedreno/a3xx/fd3_program.c
+index b30cac0881c..edaa2dbe4ab 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_program.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_program.c
+@@ -469,6 +469,8 @@ fd3_program_destroy(void *data, struct ir3_program_state *state)
+    struct fd3_program_state *so = fd3_program_state(state);
+    if (fd3_ctx->last_prog == so)
+       fd3_ctx->last_prog = NULL;
++   fd3_ctx->reg_cache[0].has_prog = false;
++   fd3_ctx->reg_cache[1].has_prog = false;
+    free(so);
+ }
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_context.h b/src/gallium/drivers/freedreno/freedreno_context.h
+index 4a6f0084448..0a0afc2a256 100644
+--- a/src/gallium/drivers/freedreno/freedreno_context.h
++++ b/src/gallium/drivers/freedreno/freedreno_context.h
+@@ -219,6 +219,11 @@ fd_print_dirty_state(BITMASK_ENUM(fd_dirty_3d_state) dirty)
+ #endif
+ }
+ 
++enum fd_dirty_tex_sub {
++   FD_TEX_SUB_SAMPLER = BIT(0),
++   FD_TEX_SUB_VIEW = BIT(1),
++};
++
+ /* per shader-stage dirty state: */
+ enum fd_dirty_shader_state {
+    FD_DIRTY_SHADER_PROG = BIT(0),
+@@ -465,6 +470,9 @@ struct fd_context {
+    /* As above, but also needs draw time resource tracking: */
+    BITMASK_ENUM(fd_dirty_shader_state) dirty_shader_resource[MESA_SHADER_STAGES] dt;
+ 
++   /* Fine-grained sampler vs texture-view dirty bits per stage (FD_TEX_SUB_*): */
++   uint8_t dirty_tex_sub[MESA_SHADER_STAGES] dt;
++
+    void *compute dt;
+    struct pipe_blend_state *blend dt;
+    struct pipe_rasterizer_state *rasterizer dt;
+@@ -712,6 +720,7 @@ fd_context_all_dirty(struct fd_context *ctx) assert_dt
+    for (unsigned i = 0; i < MESA_SHADER_STAGES; i++) {
+       ctx->dirty_shader[i] = (enum fd_dirty_shader_state) ~0;
+       ctx->dirty_shader_resource[i] = (enum fd_dirty_shader_state) ~0;
++      ctx->dirty_tex_sub[i] = FD_TEX_SUB_SAMPLER | FD_TEX_SUB_VIEW;
+    }
+ }
+ 
+@@ -725,6 +734,7 @@ fd_context_all_clean(struct fd_context *ctx) assert_dt
+    for (unsigned i = 0; i < MESA_SHADER_STAGES; i++) {
+       ctx->dirty_shader[i] = (enum fd_dirty_shader_state)0;
+       ctx->dirty_shader_resource[i] = (enum fd_dirty_shader_state)0;
++      ctx->dirty_tex_sub[i] = 0;
+    }
+ }
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index dac7b0cedf2..2e4714015a3 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -102,6 +102,7 @@ rebind_resource_in_ctx(struct fd_context *ctx,
+          struct fd_texture_stateobj *tex = &ctx->tex[stage];
+          for (unsigned i = 0; i < tex->num_textures; i++) {
+             if (tex->textures[i] && (tex->textures[i]->texture == prsc)) {
++               ctx->dirty_tex_sub[stage] |= FD_TEX_SUB_VIEW;
+                fd_dirty_shader_resource(ctx, prsc, stage,
+                                         FD_DIRTY_SHADER_TEX, false);
+                break;
+@@ -1882,6 +1883,61 @@ fd_blit_pipe(struct pipe_context *pctx,
+    fd_blit(pctx, blit_info);
+ }
+ 
++static void
++fd_texture_subdata(struct pipe_context *pctx, struct pipe_resource *prsc,
++                   unsigned level, unsigned usage, const struct pipe_box *box,
++                   const void *data, unsigned stride, uintptr_t layer_stride)
++{
++   static int fast_tex_subdata = -1;
++   if (unlikely(fast_tex_subdata < 0)) {
++      const char *env = getenv("QFD_FAST_TEX_SUBDATA");
++      fast_tex_subdata = (!env || strcmp(env, "0") != 0) ? 1 : 0;
++   }
++
++   if (fast_tex_subdata && prsc->target != PIPE_BUFFER &&
++       prsc->nr_samples <= 1 && box->depth == 1 &&
++       !util_format_is_depth_or_stencil(prsc->format)) {
++      struct fd_resource *rsc = fd_resource(prsc);
++      if (!rsc->layout.tile_mode && !rsc->stencil && rsc->bo) {
++         bool idle = (usage & PIPE_MAP_UNSYNCHRONIZED) ||
++                     (!pending(rsc, true) &&
++                      !resource_busy(rsc, FD_BO_PREP_WRITE));
++         if (idle) {
++            char *buf = fd_bo_map(rsc->bo);
++            if (buf) {
++               unsigned bw = util_format_get_blockwidth(prsc->format);
++               unsigned bh = util_format_get_blockheight(prsc->format);
++               unsigned cpp = rsc->layout.cpp;
++               unsigned nblocksx = DIV_ROUND_UP(box->width, bw);
++               unsigned nblocksy = DIV_ROUND_UP(box->height, bh);
++               unsigned row_bytes = nblocksx * cpp;
++               unsigned dst_stride = fd_resource_pitch(rsc, level);
++               uint32_t offset = (box->y / bh) * dst_stride +
++                                 (box->x / bw) * cpp +
++                                 fd_resource_offset(rsc, level, box->z);
++               uint8_t *dst = (uint8_t *)buf + offset;
++               const uint8_t *src = (const uint8_t *)data;
++
++               if (row_bytes == stride && row_bytes == dst_stride) {
++                  memcpy(dst, src, (size_t)row_bytes * nblocksy);
++               } else {
++                  for (unsigned y = 0; y < nblocksy; y++) {
++                     memcpy(dst, src, row_bytes);
++                     dst += dst_stride;
++                     src += stride;
++                  }
++               }
++               rsc->valid = true;
++               return;
++            }
++         }
++      }
++   }
++
++   u_default_texture_subdata(pctx, prsc, level, usage, box, data, stride,
++                             layer_stride);
++}
++
+ void
+ fd_resource_context_init(struct pipe_context *pctx)
+ {
+@@ -1891,7 +1947,7 @@ fd_resource_context_init(struct pipe_context *pctx)
+    pctx->buffer_unmap = u_transfer_helper_transfer_unmap;
+    pctx->texture_unmap = u_transfer_helper_transfer_unmap;
+    pctx->buffer_subdata = u_default_buffer_subdata;
+-   pctx->texture_subdata = u_default_texture_subdata;
++   pctx->texture_subdata = fd_texture_subdata;
+    pctx->resource_copy_region = fd_resource_copy_region;
+    pctx->blit = fd_blit_pipe;
+    pctx->flush_resource = fd_flush_resource;
+diff --git a/src/gallium/drivers/freedreno/freedreno_texture.c b/src/gallium/drivers/freedreno/freedreno_texture.c
+index d1123e3bc80..597793c864f 100644
+--- a/src/gallium/drivers/freedreno/freedreno_texture.c
++++ b/src/gallium/drivers/freedreno/freedreno_texture.c
+@@ -57,8 +57,10 @@ fd_sampler_states_bind(struct pipe_context *pctx, mesa_shader_stage shader,
+       changed = true;
+    }
+ 
+-   if (changed)
++   if (changed) {
++      ctx->dirty_tex_sub[shader] |= FD_TEX_SUB_SAMPLER;
+       fd_context_dirty_shader(ctx, shader, FD_DIRTY_SHADER_TEX);
++   }
+ }
+ 
+ void
+@@ -76,15 +78,20 @@ fd_set_sampler_views(struct pipe_context *pctx, mesa_shader_stage shader,
+       struct pipe_sampler_view *view = views ? views[i] : NULL;
+       unsigned p = i + start;
+ 
+-      if (tex->textures[p] != view) {
++      bool slot_changed = (tex->textures[p] != view);
++      if (slot_changed) {
+          pipe_sampler_view_reference(&tex->textures[p], view);
+          changed = true;
+       }
+ 
+       if (tex->textures[p]) {
+-         fd_resource_set_usage(tex->textures[p]->texture, FD_DIRTY_TEX);
+-         fd_dirty_shader_resource(ctx, tex->textures[p]->texture,
+-                                  shader, FD_DIRTY_SHADER_TEX, false);
++         if (slot_changed ||
++             needs_dirty_resource(ctx, tex->textures[p]->texture, false)) {
++            fd_resource_set_usage(tex->textures[p]->texture, FD_DIRTY_TEX);
++            ctx->dirty_tex_sub[shader] |= FD_TEX_SUB_VIEW;
++            fd_dirty_shader_resource(ctx, tex->textures[p]->texture,
++                                     shader, FD_DIRTY_SHADER_TEX, false);
++         }
+          tex->valid_textures |= (1 << p);
+       } else {
+          tex->valid_textures &= ~(1 << p);
+@@ -105,8 +112,10 @@ fd_set_sampler_views(struct pipe_context *pctx, mesa_shader_stage shader,
+       changed = true;
+    }
+ 
+-   if (changed)
++   if (changed) {
++      ctx->dirty_tex_sub[shader] |= FD_TEX_SUB_VIEW;
+       fd_context_dirty_shader(ctx, shader, FD_DIRTY_SHADER_TEX);
++   }
+ }
+ 
+ void

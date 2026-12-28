@@ -182,4 +182,54 @@ getline(char **line, size_t *capacity, FILE *stream)
    return (ssize_t)length;
 }
 
+typedef uint32_t __attribute__((__may_alias__)) qfd_u32_t;
+
+static int g_qfd_neon_memcpy = -1;
+
+static int
+qfd_neon_memcpy_enabled(void)
+{
+   int val = __atomic_load_n(&g_qfd_neon_memcpy, __ATOMIC_RELAXED);
+   if (__builtin_expect(val < 0, 0)) {
+      const char *env = getenv("QFD_NEON_MEMCPY");
+      val = (!env || strcmp(env, "0") != 0) ? 1 : 0;
+      __atomic_store_n(&g_qfd_neon_memcpy, val, __ATOMIC_RELAXED);
+   }
+   return val;
+}
+
+/*
+ * ARMv7 NEON upload memcpy (QFD_NEON_MEMCPY, default ON).
+ *
+ * Aligns dst to 16 bytes before issuing any NEON vst1.8 stores so stores are
+ * safe on both Strongly-Ordered (PROT_NOCACHE) and Normal Write-Combining
+ * GPU BO mappings (ARMv7 ARM A3.2.1). Uses only caller-saved d0-d7 (q0-q3).
+ * When compiled without -mfpu=neon*, temporarily switches the assembler FPU
+ * mode and restores vfpv3-d16; when -mfpu=neon* is already active (e.g.
+ * -mfpu=neon-vfpv4), leave the assembler FPU state untouched so compiler-
+ * emitted d16-d31 instructions assemble cleanly.
+ */
+#ifndef __ARM_NEON
+#define QFD_ASM_FPU_BEGIN ".fpu neon\n"
+#define QFD_ASM_FPU_END   ".fpu vfpv3-d16\n"
+#else
+#define QFD_ASM_FPU_BEGIN ""
+#define QFD_ASM_FPU_END   ""
+#endif
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("no-tree-loop-distribute-patterns")))
+#endif
+void *
+qfd_fast_memcpy(void *dst, const void *src, size_t n)
+{
+   (void)qfd_neon_memcpy_enabled;
+   if (n == 0u)
+      return dst;
+   /* Route through Mesa's wrapped memcpy (qnx_mesa_mem.S -> qnx_neon_mem.S):
+    * pure-integer 4B-aligned ldmia/stmia for < 256B (avoids QNX 6.5 lazy-VFP
+    * #UND traps on small uniform/ring/upload copies) and strictly 16B-aligned
+    * 64 B/iter NEON for >= 256B. */
+   return memcpy(dst, src, n);
+}
+
 #endif

@@ -1,0 +1,716 @@
+diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+index 7695abcbb2b..0343deb7189 100644
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+@@ -229,6 +229,8 @@ fd_submit_sp_flush_prep(struct fd_submit *submit, int in_fence_fd,
+    return has_shared;
+ }
+ 
++static int flush_waiters = 0;
++
+ static void
+ fd_submit_sp_flush_execute(void *job, void *gdata, int thread_index)
+ {
+@@ -241,7 +243,8 @@ fd_submit_sp_flush_execute(void *job, void *gdata, int thread_index)
+    pthread_mutex_lock(&flush_mtx);
+    assert(fd_fence_before(pipe->last_submit_fence, fd_submit->base.fence));
+    pipe->last_submit_fence = fd_submit->base.fence;
+-   pthread_cond_broadcast(&flush_cnd);
++   if (flush_waiters > 0)
++      pthread_cond_broadcast(&flush_cnd);
+    pthread_mutex_unlock(&flush_mtx);
+ 
+    DEBUG_MSG("finish: %u", submit->fence);
+@@ -426,8 +429,12 @@ fd_pipe_sp_flush(struct fd_pipe *pipe, uint32_t fence)
+     * them to the kernel
+     */
+    pthread_mutex_lock(&flush_mtx);
+-   while (fd_fence_before(pipe->last_submit_fence, fence)) {
+-      pthread_cond_wait(&flush_cnd, &flush_mtx);
++   if (fd_fence_before(pipe->last_submit_fence, fence)) {
++      flush_waiters++;
++      while (fd_fence_before(pipe->last_submit_fence, fence)) {
++         pthread_cond_wait(&flush_cnd, &flush_mtx);
++      }
++      flush_waiters--;
+    }
+    pthread_mutex_unlock(&flush_mtx);
+ }
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_context.h b/src/gallium/drivers/freedreno/a3xx/fd3_context.h
+index f52183357f0..38cc2c58530 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_context.h
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_context.h
+@@ -24,6 +24,16 @@ struct fd3_ring_reg_cache {
+    uint32_t pc_prim_vtx_cntl;
+    bool has_restart_index;
+    uint32_t pc_restart_index;
++   bool has_vfd_index;
++   uint32_t vfd_index_min;
++   uint32_t vfd_index_max;
++   uint32_t vfd_instanceid_offset;
++   uint32_t vfd_index_offset;
++   bool has_mrt_blend[4];
++   uint32_t rb_mrt_control[4];
++   uint32_t rb_mrt_blend_control[4];
++   bool need_postdraw_hlsq_clear;
++   uint32_t hlsq_ctrl0_base;
+ };
+ 
+ struct fd3_context {
+@@ -49,6 +59,17 @@ struct fd3_context {
+    struct fd3_ring_reg_cache reg_cache[2];
+ };
+ 
++static inline bool
++qfd_v127_hw_regs(void)
++{
++   static int enabled = -1;
++   if (unlikely(enabled < 0)) {
++      const char *env = getenv("QFD_V127_HW_REGS");
++      enabled = (!env || strcmp(env, "0") != 0) ? 1 : 0;
++   }
++   return enabled != 0;
++}
++
+ static inline struct fd3_ring_reg_cache *
+ fd3_get_ring_reg_cache(struct fd3_context *fd3_ctx, unsigned batch_seqno,
+                        const struct fd_ringbuffer *ring, bool binning_pass)
+@@ -59,6 +80,12 @@ fd3_get_ring_reg_cache(struct fd3_context *fd3_ctx, unsigned batch_seqno,
+       c->ring = ring;
+       c->has_prim_vtx_cntl = false;
+       c->has_restart_index = false;
++      c->has_vfd_index = false;
++      c->has_mrt_blend[0] = false;
++      c->has_mrt_blend[1] = false;
++      c->has_mrt_blend[2] = false;
++      c->has_mrt_blend[3] = false;
++      c->need_postdraw_hlsq_clear = false;
+    }
+    return c;
+ }
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_draw.c b/src/gallium/drivers/freedreno/a3xx/fd3_draw.c
+index f4057164af6..36d2c6b0d8a 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_draw.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_draw.c
+@@ -60,24 +60,42 @@ draw_impl(struct fd_context *ctx, struct fd_ringbuffer *ring,
+       OUT_RING(ring, 0x0000000b); /* PC_VERTEX_REUSE_BLOCK_CNTL */
+    }
+ 
+-   OUT_PKT0(ring, REG_A3XX_VFD_INDEX_MIN, 4);
+-   OUT_RING(ring, info->index_bounds_valid
+-                     ? add_sat(info->min_index,
+-                               info->index_size ? emit->draw->index_bias : 0)
+-                     : 0); /* VFD_INDEX_MIN */
+-   OUT_RING(ring, info->index_bounds_valid
+-                     ? add_sat(info->max_index,
+-                               info->index_size ? emit->draw->index_bias : 0)
+-                     : ~0);              /* VFD_INDEX_MAX */
+-   OUT_RING(ring, info->start_instance); /* VFD_INSTANCEID_OFFSET */
+-   OUT_RING(ring, info->index_size ? emit->draw->index_bias
+-                                   : emit->draw->start); /* VFD_INDEX_OFFSET */
+-
+-   uint32_t restart_index =
+-      info->primitive_restart ? info->restart_index : 0xffffffff;
+    struct fd3_ring_reg_cache *rc =
+       fd3_get_ring_reg_cache(fd3_context(ctx), ctx->batch->seqno, ring,
+                              emit->binning_pass);
++
++   uint32_t vfd_min = info->index_bounds_valid
++                         ? add_sat(info->min_index,
++                                   info->index_size ? emit->draw->index_bias : 0)
++                         : 0;
++   uint32_t vfd_max = info->index_bounds_valid
++                         ? add_sat(info->max_index,
++                                   info->index_size ? emit->draw->index_bias : 0)
++                         : ~0u;
++   uint32_t vfd_inst = info->start_instance;
++   uint32_t vfd_off = info->index_size ? emit->draw->index_bias
++                                       : emit->draw->start;
++   if (!dedup_draw_regs || !rc->has_vfd_index ||
++       rc->vfd_index_min != vfd_min || rc->vfd_index_max != vfd_max ||
++       rc->vfd_instanceid_offset != vfd_inst) {
++      OUT_PKT0(ring, REG_A3XX_VFD_INDEX_MIN, 4);
++      OUT_RING(ring, vfd_min);  /* VFD_INDEX_MIN */
++      OUT_RING(ring, vfd_max);  /* VFD_INDEX_MAX */
++      OUT_RING(ring, vfd_inst); /* VFD_INSTANCEID_OFFSET */
++      OUT_RING(ring, vfd_off);  /* VFD_INDEX_OFFSET */
++      rc->has_vfd_index = true;
++      rc->vfd_index_min = vfd_min;
++      rc->vfd_index_max = vfd_max;
++      rc->vfd_instanceid_offset = vfd_inst;
++      rc->vfd_index_offset = vfd_off;
++   } else if (rc->vfd_index_offset != vfd_off) {
++      OUT_PKT0(ring, REG_A3XX_VFD_INDEX_OFFSET, 1);
++      OUT_RING(ring, vfd_off);
++      rc->vfd_index_offset = vfd_off;
++   }
++
++   uint32_t restart_index =
++      info->primitive_restart ? info->restart_index : 0xffffffff;
+    if (!dedup_draw_regs || !rc->has_restart_index ||
+        rc->pc_restart_index != restart_index) {
+       OUT_PKT0(ring, REG_A3XX_PC_RESTART_INDEX, 1);
+@@ -91,9 +109,102 @@ draw_impl(struct fd_context *ctx, struct fd_ringbuffer *ring,
+        fd3_emit_get_vp(emit)->writes_psize && (info->mode == MESA_PRIM_POINTS))
+       primtype = DI_PT_POINTLIST_PSIZE;
+ 
+-   fd_draw_emit(ctx->batch, ring, primtype,
+-                emit->binning_pass ? IGNORE_VISIBILITY : USE_VISIBILITY, info,
++   enum pc_di_vis_cull_mode vismode =
++      (emit->binning_pass || !emit->may_use_hw_binning) ? IGNORE_VISIBILITY
++                                                        : USE_VISIBILITY;
++   fd_draw_emit(ctx->batch, ring, primtype, vismode, info,
+                 emit->draw, index_offset);
++
++   /* Match Android V@127.0 oxili_wa_postdraw (0xc0130): clear SPSHADERRESTART
++    * (bit 9) and SPCONSTFULLUPDATE (bit 29) in HLSQ_CONTROL_0_REG after a
++    * program-dirty draw so back-to-back draws overlap SP waves cleanly. */
++   if (emit->emitted_hlsq_ctrl0) {
++      static int postdraw_hlsq_clear = -1;
++      if (unlikely(postdraw_hlsq_clear < 0)) {
++         const char *env = getenv("QFD_POSTDRAW_HLSQ_CLEAR");
++         postdraw_hlsq_clear = (!env || strcmp(env, "0") != 0) ? 1 : 0;
++      }
++      if (postdraw_hlsq_clear) {
++         OUT_PKT0(ring, REG_A3XX_HLSQ_CONTROL_0_REG, 1);
++         OUT_RING(ring, emit->hlsq_ctrl0_base);
++      }
++      emit->emitted_hlsq_ctrl0 = false;
++   }
++}
++
++static bool
++fd3_gmem_fits(const struct fd_dev_info *info, uint32_t gmem_sz,
++              uint32_t gmem_align, const uint32_t *cpps, unsigned n_att,
++              uint32_t bin_w, uint32_t bin_h)
++{
++   if (bin_w > info->tile_max_w || bin_h > info->tile_max_h)
++      return false;
++
++   uint64_t total = 0;
++   uint64_t pixels = (uint64_t)bin_w * bin_h;
++   uint64_t align_mask = (uint64_t)gmem_align - 1;
++   for (unsigned i = 0; i < n_att; i++) {
++      total = (total + align_mask) & ~align_mask;
++      total += pixels * cpps[i];
++      if (total > gmem_sz)
++         return false;
++   }
++   return true;
++}
++
++/* Conservative upper-bound check: if the entire framebuffer fits in <= 2 GMEM
++ * tiles (e.g. 480x272 RGBA8/RGB565 PSP FBOs on 512 KiB A320 GMEM),
++ * fd3_gmem.c:use_hw_binning() is guaranteed false at flush time — skip
++ * building the discarded batch->binning stream and flush-time draw_patches. */
++static bool
++fd3_batch_may_use_hw_binning(struct fd_context *ctx, struct fd_batch *batch)
++{
++   if (!fd_binning_enabled)
++      return false;
++
++   static int skip_2bin = -1;
++   if (unlikely(skip_2bin < 0)) {
++      const char *env = getenv("QFD_SKIP_2BIN_PASS");
++      skip_2bin = (!env || strcmp(env, "0") != 0) ? 1 : 0;
++   }
++   if (!skip_2bin)
++      return true;
++
++   struct pipe_framebuffer_state *pfb = &batch->framebuffer;
++   uint32_t samples = MAX2(1u, pfb->samples);
++   uint32_t cpps[PIPE_MAX_COLOR_BUFS + 2];
++   unsigned n_att = 0;
++   for (unsigned i = 0; i < pfb->nr_cbufs && n_att < ARRAY_SIZE(cpps); i++) {
++      uint32_t cpp = pfb->cbufs[i].texture
++                        ? util_format_get_blocksize(pipe_surface_format(&pfb->cbufs[i]))
++                        : 4u;
++      cpps[n_att++] = cpp * samples;
++   }
++   if (pfb->zsbuf.texture && n_att < ARRAY_SIZE(cpps)) {
++      struct fd_resource *rsc = fd_resource(pfb->zsbuf.texture);
++      cpps[n_att++] =
++         util_format_get_blocksize(pipe_surface_format(&pfb->zsbuf)) * samples;
++      if (rsc->stencil && n_att < ARRAY_SIZE(cpps))
++         cpps[n_att++] = rsc->stencil->layout.cpp * samples;
++   }
++   if (n_att == 0)
++      return false;
++
++   const struct fd_dev_info *info = ctx->screen->info;
++   uint32_t gmem_sz = ctx->screen->gmemsize_bytes;
++   /* Match freedreno_gmem.c:gmem_key_init() (gmem_page_align = 4 => 16 KiB). */
++   uint32_t gmem_align = 4u * 0x1000u;
++   uint32_t w = align(pfb->width, info->tile_align_w);
++   uint32_t h = align(pfb->height, info->tile_align_h);
++   if (fd3_gmem_fits(info, gmem_sz, gmem_align, cpps, n_att, w, h))
++      return false;
++   uint32_t h2 = align(DIV_ROUND_UP(pfb->height, 2), info->tile_align_h);
++   if (fd3_gmem_fits(info, gmem_sz, gmem_align, cpps, n_att, w, h2))
++      return false;
++   uint32_t w2 = align(DIV_ROUND_UP(pfb->width, 2), info->tile_align_w);
++   if (fd3_gmem_fits(info, gmem_sz, gmem_align, cpps, n_att, w2, h))
++      return false;
++   return true;
+ }
+ 
+ static bool
+@@ -150,12 +261,14 @@ fd3_draw_vbo(struct fd_context *ctx, const struct pipe_draw_info *info,
+    if (!emit.prog)
+       return false;
+ 
+-   fd_blend_tracking(ctx);
++   if (dirty & (FD_DIRTY_BLEND | FD_DIRTY_FRAMEBUFFER))
++      fd_blend_tracking(ctx);
+ 
+    const struct ir3_shader_variant *vp = fd3_emit_get_vp(&emit);
+    const struct ir3_shader_variant *fp = fd3_emit_get_fp(&emit);
+ 
+-   ir3_update_max_tf_vtx(ctx, vp);
++   if (unlikely(ctx->streamout.num_targets > 0))
++      ir3_update_max_tf_vtx(ctx, vp);
+ 
+    /* do regular pass first: */
+ 
+@@ -164,21 +277,26 @@ fd3_draw_vbo(struct fd_context *ctx, const struct pipe_draw_info *info,
+       ctx->stats.fs_regs += ir3_shader_halfregs(fp);
+    }
+ 
++   bool may_bin = fd3_batch_may_use_hw_binning(ctx, ctx->batch);
++   emit.may_use_hw_binning = may_bin;
+    emit.binning_pass = false;
+    emit.dirty = dirty;
+    draw_impl(ctx, ctx->batch->draw, &emit, index_offset);
+ 
+    /* and now binning pass: */
+-   if (fd_binning_enabled) {
++   if (may_bin) {
+       emit.binning_pass = true;
+       emit.emitted_indirect = false;
++      emit.emitted_hlsq_ctrl0 = false;
+       emit.dirty = dirty & ~(FD_DIRTY_BLEND);
+       emit.vs = NULL; /* we changed key so need to refetch vs */
+       emit.fs = NULL;
+       draw_impl(ctx, ctx->batch->binning, &emit, index_offset);
+    }
+ 
+-   fd_context_all_clean(ctx);
++   if (dirty || ctx->dirty_shader[MESA_SHADER_VERTEX] ||
++       ctx->dirty_shader[MESA_SHADER_FRAGMENT])
++      fd_context_all_clean(ctx);
+ 
+    ctx->batch->num_vertices += draw->count * info->instance_count;
+ 
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_emit.c b/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
+index 0d24dd2c354..5e52bb4e63f 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
+@@ -527,6 +527,7 @@ fd3_emit_vertex_bufs(struct fd_ringbuffer *ring, struct fd3_emit *emit)
+                      A3XX_VFD_CONTROL_0_STRMDECINSTRCNT(j) |
+                      A3XX_VFD_CONTROL_0_STRMFETCHINSTRCNT(j));
+    OUT_RING(ring, A3XX_VFD_CONTROL_1_MAXSTORAGE(1) | // XXX
++                     A3XX_VFD_CONTROL_1_MAXTHRESHOLD(qfd_v127_hw_regs() ? 8 : 0) |
+                      A3XX_VFD_CONTROL_1_REGID4VTX(vertex_regid) |
+                      A3XX_VFD_CONTROL_1_REGID4INST(instance_regid));
+ 
+@@ -555,6 +556,25 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+    const struct ir3_shader_variant *fp = fd3_emit_get_fp(emit);
+    const enum fd_dirty_3d_state dirty = emit->dirty;
+ 
++   /* Ultra-fast clean-draw short-circuit when no 3D/shader state changed and
++    * PC_PRIM_VTX_CNTL (primitive_restart) & driver-params are unchanged. */
++   if (dirty == 0 &&
++       !ctx->dirty_shader[MESA_SHADER_VERTEX] &&
++       !ctx->dirty_shader[MESA_SHADER_FRAGMENT] &&
++       !vp->need_driver_params) {
++      struct fd3_ring_reg_cache *rc =
++         fd3_get_ring_reg_cache(fd3_context(ctx), ctx->batch->seqno, ring,
++                                emit->binning_pass);
++      bool want_restart = emit->info && emit->info->index_size &&
++                          emit->info->primitive_restart;
++      bool have_restart = (rc->pc_prim_vtx_cntl &
++                           A3XX_PC_PRIM_VTX_CNTL_PRIMITIVE_RESTART) != 0;
++      if (rc->has_prim_vtx_cntl && want_restart == have_restart) {
++         emit->emitted_indirect = false;
++         return;
++      }
++   }
++
+    emit_marker(ring, 5);
+ 
+    if (dirty & FD_DIRTY_SAMPLE_MASK) {
+@@ -843,9 +863,15 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+ 
+    if (dirty & (FD_DIRTY_BLEND | FD_DIRTY_FRAMEBUFFER)) {
+       struct fd3_blend_stateobj *blend = fd3_blend_stateobj(ctx->blend);
++      struct fd3_ring_reg_cache *rc =
++         fd3_get_ring_reg_cache(fd3_context(ctx), ctx->batch->seqno, ring,
++                                emit->binning_pass);
++      uint32_t nr_mrt = (dirty & FD_DIRTY_FRAMEBUFFER)
++                           ? (uint32_t)ARRAY_SIZE(blend->rb_mrt)
++                           : MAX2(1u, ctx->batch->framebuffer.nr_cbufs);
+       uint32_t i;
+ 
+-      for (i = 0; i < ARRAY_SIZE(blend->rb_mrt); i++) {
++      for (i = 0; i < nr_mrt; i++) {
+          enum pipe_format format =
+             pipe_surface_format(&ctx->batch->framebuffer.cbufs[i]);
+          const struct util_format_description *desc =
+@@ -882,13 +908,23 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+                control |= A3XX_RB_MRT_CONTROL_READ_DEST_ENABLE;
+          }
+ 
+-         OUT_PKT0(ring, REG_A3XX_RB_MRT_CONTROL(i), 1);
+-         OUT_RING(ring, control);
++         uint32_t blend_ctrl =
++            blend->rb_mrt[i].blend_control |
++            COND(!is_float, A3XX_RB_MRT_BLEND_CONTROL_CLAMP_ENABLE);
+ 
+-         OUT_PKT0(ring, REG_A3XX_RB_MRT_BLEND_CONTROL(i), 1);
+-         OUT_RING(ring,
+-                  blend->rb_mrt[i].blend_control |
+-                     COND(!is_float, A3XX_RB_MRT_BLEND_CONTROL_CLAMP_ENABLE));
++         if (!rc->has_mrt_blend[i] || rc->rb_mrt_control[i] != control) {
++            OUT_PKT0(ring, REG_A3XX_RB_MRT_CONTROL(i), 1);
++            OUT_RING(ring, control);
++            rc->rb_mrt_control[i] = control;
++         }
++
++         if (!rc->has_mrt_blend[i] ||
++             rc->rb_mrt_blend_control[i] != blend_ctrl) {
++            OUT_PKT0(ring, REG_A3XX_RB_MRT_BLEND_CONTROL(i), 1);
++            OUT_RING(ring, blend_ctrl);
++            rc->rb_mrt_blend_control[i] = blend_ctrl;
++         }
++         rc->has_mrt_blend[i] = true;
+       }
+    }
+ 
+@@ -984,14 +1020,22 @@ fd3_emit_restore(struct fd_batch *batch, struct fd_ringbuffer *ring)
+    OUT_RING(ring, 0x00000000); /* VPC_VARY_CYLWRAP_ENABLE_0 */
+    OUT_RING(ring, 0x00000000); /* VPC_VARY_CYLWRAP_ENABLE_1 */
+ 
++   /* Match both factory QNX OpenGLES20.so and Android V@127.0 A320 block
++    * mode/cache control registers (toggleable via QFD_V127_HW_REGS=0). */
++   bool v127_regs = qfd_v127_hw_regs();
+    OUT_PKT0(ring, REG_A3XX_UNKNOWN_0E43, 1);
+-   OUT_RING(ring, 0x00000001); /* UNKNOWN_0E43 */
++   OUT_RING(ring, v127_regs ? 0x00000000 : 0x00000001); /* VFD_MODE_CONTROL */
+ 
+    OUT_PKT0(ring, REG_A3XX_UNKNOWN_0F03, 1);
+-   OUT_RING(ring, 0x00000001); /* UNKNOWN_0F03 */
++   OUT_RING(ring, v127_regs ? 0x00000000 : 0x00000001); /* TPL1_TP_MODE_CONTROL */
+ 
+    OUT_PKT0(ring, REG_A3XX_UNKNOWN_0EE0, 1);
+-   OUT_RING(ring, 0x00000003); /* UNKNOWN_0EE0 */
++   OUT_RING(ring, v127_regs ? 0x00000002 : 0x00000003); /* SP_MODE_CONTROL */
++
++   if (v127_regs) {
++      OUT_PKT0(ring, REG_A3XX_UNKNOWN_0EA6, 1);
++      OUT_RING(ring, 0x00000007); /* UCHE_CACHE_WAYS_VFD */
++   }
+ 
+    OUT_PKT0(ring, REG_A3XX_UNKNOWN_0C3D, 1);
+    OUT_RING(ring, 0x00000001); /* UNKNOWN_0C3D */
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_emit.h b/src/gallium/drivers/freedreno/a3xx/fd3_emit.h
+index d6677ee60fe..90d2d9091de 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_emit.h
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_emit.h
+@@ -41,6 +41,9 @@ struct fd3_emit {
+    bool rasterflat;
+    bool skip_consts;
+    bool emitted_indirect;
++   bool emitted_hlsq_ctrl0;
++   bool may_use_hw_binning;
++   uint32_t hlsq_ctrl0_base;
+ 
+    /* cached to avoid repeated lookups of same variants: */
+    const struct ir3_shader_variant *vs, *fs;
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c b/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c
+index 478b71b7688..45b0e4a264a 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c
+@@ -149,6 +149,9 @@ use_hw_binning(struct fd_batch *batch)
+    if ((gmem->maxpw > 15) || (gmem->maxph > 15))
+       return false;
+ 
++   if (fd_ringbuffer_empty(batch->binning))
++      return false;
++
+    return fd_binning_enabled && ((gmem->nbins_x * gmem->nbins_y) > 2);
+ }
+ 
+@@ -363,6 +366,9 @@ fd3_emit_tile_gmem2mem(struct fd_batch *batch,
+    struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+    int i;
+ 
++   if (!batch->resolve)
++      return;
++
+    emit_resolve_pass_setup(batch);
+ 
+    if (batch->resolve & (FD_BUFFER_DEPTH | FD_BUFFER_STENCIL)) {
+@@ -504,7 +510,14 @@ fd3_emit_tile_mem2gmem(struct fd_batch *batch,
+    OUT_RING(ring, A3XX_RB_RENDER_CONTROL_ALPHA_TEST_FUNC(FUNC_ALWAYS) |
+                      A3XX_RB_RENDER_CONTROL_BIN_WIDTH(gmem->bin_w));
+ 
+-   fd_wfi(batch, ring);
++   static int skip_tile_wfi = -1;
++   if (unlikely(skip_tile_wfi < 0)) {
++      const char *env = getenv("QFD_SKIP_TILE_WFI");
++      skip_tile_wfi = (!env || strcmp(env, "0") != 0) ? 1 : 0;
++   }
++
++   if (!skip_tile_wfi)
++      fd_wfi(batch, ring);
+    OUT_PKT0(ring, REG_A3XX_RB_DEPTH_CONTROL, 1);
+    OUT_RING(ring, A3XX_RB_DEPTH_CONTROL_ZFUNC(FUNC_LESS));
+ 
+@@ -516,7 +529,8 @@ fd3_emit_tile_mem2gmem(struct fd_batch *batch,
+    OUT_RING(ring,
+             A3XX_GRAS_CL_CLIP_CNTL_IJ_PERSP_CENTER); /* GRAS_CL_CLIP_CNTL */
+ 
+-   fd_wfi(batch, ring);
++   if (!skip_tile_wfi)
++      fd_wfi(batch, ring);
+    OUT_PKT0(ring, REG_A3XX_GRAS_CL_VPORT_XOFFSET, 6);
+    OUT_RING(ring, A3XX_GRAS_CL_VPORT_XOFFSET((float)bin_w / 2.0f - 0.5f));
+    OUT_RING(ring, A3XX_GRAS_CL_VPORT_XSCALE((float)bin_w / 2.0f));
+@@ -668,10 +682,17 @@ fd3_emit_sysmem_prep(struct fd_batch *batch) assert_dt
+    OUT_RING(ring, A3XX_RB_WINDOW_OFFSET_X(0) | A3XX_RB_WINDOW_OFFSET_Y(0));
+ 
+    OUT_PKT0(ring, REG_A3XX_GRAS_SC_SCREEN_SCISSOR_TL, 2);
+-   OUT_RING(ring, A3XX_GRAS_SC_SCREEN_SCISSOR_TL_X(0) |
+-                     A3XX_GRAS_SC_SCREEN_SCISSOR_TL_Y(0));
+-   OUT_RING(ring, A3XX_GRAS_SC_SCREEN_SCISSOR_BR_X(pfb->width - 1) |
+-                     A3XX_GRAS_SC_SCREEN_SCISSOR_BR_Y(pfb->height - 1));
++   if (pfb->width == 0 || pfb->height == 0) {
++      OUT_RING(ring, A3XX_GRAS_SC_SCREEN_SCISSOR_TL_X(1) |
++                        A3XX_GRAS_SC_SCREEN_SCISSOR_TL_Y(1));
++      OUT_RING(ring, A3XX_GRAS_SC_SCREEN_SCISSOR_BR_X(0) |
++                        A3XX_GRAS_SC_SCREEN_SCISSOR_BR_Y(0));
++   } else {
++      OUT_RING(ring, A3XX_GRAS_SC_SCREEN_SCISSOR_TL_X(0) |
++                        A3XX_GRAS_SC_SCREEN_SCISSOR_TL_Y(0));
++      OUT_RING(ring, A3XX_GRAS_SC_SCREEN_SCISSOR_BR_X(pfb->width - 1) |
++                        A3XX_GRAS_SC_SCREEN_SCISSOR_BR_Y(pfb->height - 1));
++   }
+ 
+    OUT_PKT0(ring, REG_A3XX_RB_MODE_CONTROL, 1);
+    OUT_RING(ring, A3XX_RB_MODE_CONTROL_RENDER_MODE(RB_RENDERING_PASS) |
+@@ -797,7 +818,7 @@ emit_binning_pass(struct fd_batch *batch) assert_dt
+    OUT_RING(ring, A3XX_SP_SP_CTRL_REG_RESOLVE |
+                      A3XX_SP_SP_CTRL_REG_CONSTMODE(1) |
+                      A3XX_SP_SP_CTRL_REG_SLEEPMODE(1) |
+-                     A3XX_SP_SP_CTRL_REG_L0MODE(0));
++                     A3XX_SP_SP_CTRL_REG_L0MODE(qfd_v127_hw_regs() ? 1 : 0));
+ 
+    OUT_PKT0(ring, REG_A3XX_RB_LRZ_VSC_CONTROL, 1);
+    OUT_RING(ring, 0x00000000);
+@@ -938,8 +959,15 @@ fd3_emit_tile_renderprep(struct fd_batch *batch,
+ 
+       assert(pipe->w && pipe->h);
+ 
+-      fd_event_write(batch, ring, HLSQ_FLUSH);
+-      fd_wfi(batch, ring);
++      static int skip_tile_wfi = -1;
++      if (unlikely(skip_tile_wfi < 0)) {
++         const char *env = getenv("QFD_SKIP_TILE_WFI");
++         skip_tile_wfi = (!env || strcmp(env, "0") != 0) ? 1 : 0;
++      }
++      if (!skip_tile_wfi) {
++         fd_event_write(batch, ring, HLSQ_FLUSH);
++         fd_wfi(batch, ring);
++      }
+ 
+       OUT_PKT0(ring, REG_A3XX_PC_VSTREAM_CONTROL, 1);
+       OUT_RING(ring, A3XX_PC_VSTREAM_CONTROL_SIZE(pipe->w * pipe->h) |
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_program.c b/src/gallium/drivers/freedreno/a3xx/fd3_program.c
+index d968ad351e9..c2fc3250764 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_program.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_program.c
+@@ -176,10 +176,15 @@ fd3_program_emit(struct fd_ringbuffer *ring, struct fd3_emit *emit, int nr,
+     * emitted if frag-prog is dirty vs if vert-prog is dirty..
+     */
+ 
++   uint32_t hlsq_ctrl0_base =
++      A3XX_HLSQ_CONTROL_0_REG_FSTHREADSIZE(FOUR_QUADS) |
++      A3XX_HLSQ_CONTROL_0_REG_FSSUPERTHREADENABLE |
++      A3XX_HLSQ_CONTROL_0_REG_CONSTMODE(constmode);
++   emit->hlsq_ctrl0_base = hlsq_ctrl0_base;
++   emit->emitted_hlsq_ctrl0 = true;
++
+    OUT_PKT0(ring, REG_A3XX_HLSQ_CONTROL_0_REG, 6);
+-   OUT_RING(ring, A3XX_HLSQ_CONTROL_0_REG_FSTHREADSIZE(FOUR_QUADS) |
+-                     A3XX_HLSQ_CONTROL_0_REG_FSSUPERTHREADENABLE |
+-                     A3XX_HLSQ_CONTROL_0_REG_CONSTMODE(constmode) |
++   OUT_RING(ring, hlsq_ctrl0_base |
+                      /* NOTE:  I guess SHADERRESTART and CONSTFULLUPDATE maybe
+                       * flush some caches? I think we only need to set those
+                       * bits if we have updated const or shader..
+@@ -208,7 +213,7 @@ fd3_program_emit(struct fd_ringbuffer *ring, struct fd3_emit *emit, int nr,
+    OUT_RING(ring, A3XX_SP_SP_CTRL_REG_CONSTMODE(constmode) |
+                      COND(emit->binning_pass, A3XX_SP_SP_CTRL_REG_BINNING) |
+                      A3XX_SP_SP_CTRL_REG_SLEEPMODE(1) |
+-                     A3XX_SP_SP_CTRL_REG_L0MODE(0));
++                     A3XX_SP_SP_CTRL_REG_L0MODE(qfd_v127_hw_regs() ? 1 : 0));
+ 
+    OUT_PKT0(ring, REG_A3XX_SP_VS_LENGTH_REG, 1);
+    OUT_RING(ring, A3XX_SP_VS_LENGTH_REG_SHADERLENGTH(vp->instrlen));
+@@ -421,15 +426,9 @@ fd3_program_emit(struct fd_ringbuffer *ring, struct fd3_emit *emit, int nr,
+    if (vpbuffer == BUFFER)
+       emit->emitted_indirect |= emit_shader(ring, vp);
+ 
+-   OUT_PKT0(ring, REG_A3XX_VFD_PERFCOUNTER0_SELECT, 1);
+-   OUT_RING(ring, 0x00000000); /* VFD_PERFCOUNTER0_SELECT */
+-
+    if (!emit->binning_pass) {
+       if (fpbuffer == BUFFER)
+          emit->emitted_indirect |= emit_shader(ring, fp);
+-
+-      OUT_PKT0(ring, REG_A3XX_VFD_PERFCOUNTER0_SELECT, 1);
+-      OUT_RING(ring, 0x00000000); /* VFD_PERFCOUNTER0_SELECT */
+    }
+ }
+ 
+diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_zsa.c b/src/gallium/drivers/freedreno/a3xx/fd3_zsa.c
+index 520ae6c8767..ae643178333 100644
+--- a/src/gallium/drivers/freedreno/a3xx/fd3_zsa.c
++++ b/src/gallium/drivers/freedreno/a3xx/fd3_zsa.c
+@@ -29,9 +29,14 @@ fd3_zsa_state_create(struct pipe_context *pctx,
+    so->rb_depth_control |=
+       A3XX_RB_DEPTH_CONTROL_ZFUNC(cso->depth_func); /* maps 1:1 */
+ 
+-   if (cso->depth_enabled)
+-      so->rb_depth_control |=
+-         A3XX_RB_DEPTH_CONTROL_Z_TEST_ENABLE | A3XX_RB_DEPTH_CONTROL_Z_READ_ENABLE;
++   if (cso->depth_enabled) {
++      so->rb_depth_control |= A3XX_RB_DEPTH_CONTROL_Z_TEST_ENABLE;
++      /* Matching oxili_setup_depthcontrol_z_read: skip GMEM depth read when
++       * ZFUNC is NEVER or ALWAYS. */
++      if (cso->depth_func != PIPE_FUNC_NEVER &&
++          cso->depth_func != PIPE_FUNC_ALWAYS)
++         so->rb_depth_control |= A3XX_RB_DEPTH_CONTROL_Z_READ_ENABLE;
++   }
+ 
+    if (cso->depth_writemask)
+       so->rb_depth_control |= A3XX_RB_DEPTH_CONTROL_Z_WRITE_ENABLE;
+diff --git a/src/mesa/main/shaderapi.c b/src/mesa/main/shaderapi.c
+index 06b6a709ef1..e73f36c3ad7 100644
+--- a/src/mesa/main/shaderapi.c
++++ b/src/mesa/main/shaderapi.c
+@@ -2205,6 +2205,17 @@ use_program(GLuint program, bool no_error)
+    GET_CURRENT_CONTEXT(ctx);
+    struct gl_shader_program *shProg = NULL;
+ 
++   /* Lockless fast-path for redundant glUseProgram(current_program). */
++   if (program && ctx->_Shader == &ctx->Shader &&
++       ctx->Shader.ActiveProgram &&
++       ctx->Shader.ActiveProgram->Name == program &&
++       !ctx->Shader.ActiveProgram->DeletePending &&
++       ctx->Shader.ActiveProgram->data &&
++       ctx->Shader.ActiveProgram->data->LinkStatus &&
++       (no_error || !_mesa_is_xfb_active_and_unpaused(ctx))) {
++      return;
++   }
++
+    if (no_error) {
+       if (program) {
+          shProg = _mesa_lookup_shader_program(ctx, program);
+diff --git a/src/util/u_queue.c b/src/util/u_queue.c
+index 8d97f391987..0b5ea58a417 100644
+--- a/src/util/u_queue.c
++++ b/src/util/u_queue.c
+@@ -267,6 +267,12 @@ struct thread_input {
+    int thread_index;
+ };
+ 
++#if defined(__QNXNTO__)
++#include <pthread.h>
++#include <sched.h>
++#include <sys/neutrino.h>
++#endif
++
+ static int
+ util_queue_thread_func(void *input)
+ {
+@@ -298,6 +304,26 @@ util_queue_thread_func(void *input)
+       char name[16];
+       snprintf(name, sizeof(name), "%s%i", queue->name, thread_index);
+       u_thread_setname(name);
++#if defined(__QNXNTO__)
++      /* Pin Mesa worker threads on QNX APQ8064 to avoid SMP lazy-VFP traps:
++       *   "gl" (glthread) -> CPU 1 (override via QFD_GLTHREAD_CPU=-1)
++       *   "sq" (submitq)  -> CPU 3 + SCHED_FIFO prio 20 (QFD_SUBQ_CPU=-1) */
++      if (strcmp(queue->name, "gl") == 0) {
++         const char *ge = getenv("QFD_GLTHREAD_CPU");
++         int cpu = ge ? atoi(ge) : 1;
++         if (cpu >= 0 && cpu < 4)
++            (void)ThreadCtl(_NTO_TCTL_RUNMASK, (void *)(uintptr_t)(1u << (unsigned)cpu));
++      } else if (strcmp(queue->name, "sq") == 0) {
++         struct sched_param sp;
++         memset(&sp, 0, sizeof(sp));
++         sp.sched_priority = 20;
++         (void)pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
++         const char *se = getenv("QFD_SUBQ_CPU");
++         int cpu = se ? atoi(se) : 3;
++         if (cpu >= 0 && cpu < 4)
++            (void)ThreadCtl(_NTO_TCTL_RUNMASK, (void *)(uintptr_t)(1u << (unsigned)cpu));
++      }
++#endif
+    }
+ 
+    while (1) {
+@@ -309,7 +335,9 @@ util_queue_thread_func(void *input)
+       /* wait if the queue is empty */
+       while (thread_index < queue->num_threads && queue->num_queued == 0) {
+          util_perfetto_thread_flush();
++         queue->num_queued_waiters++;
+          cnd_wait(&queue->has_queued_cond, &queue->lock);
++         queue->num_queued_waiters--;
+       }
+ 
+       /* only kill threads that are above "num_threads" */
+@@ -323,7 +351,8 @@ util_queue_thread_func(void *input)
+       queue->read_idx = (queue->read_idx + 1) % queue->max_jobs;
+ 
+       queue->num_queued--;
+-      cnd_signal(&queue->has_space_cond);
++      if (queue->num_space_waiters > 0)
++         cnd_signal(&queue->has_space_cond);
+       if (job.job)
+          queue->total_jobs_size -= job.job_size;
+       mtx_unlock(&queue->lock);
+@@ -644,7 +673,9 @@ util_queue_add_job_locked(struct util_queue *queue,
+          /* Wait until there is a free slot. */
+          while (queue->num_queued == queue->max_jobs) {
+             util_perfetto_thread_flush();
++            queue->num_space_waiters++;
+             cnd_wait(&queue->has_space_cond, &queue->lock);
++            queue->num_space_waiters--;
+          }
+       }
+    }
+@@ -662,7 +693,8 @@ util_queue_add_job_locked(struct util_queue *queue,
+    queue->total_jobs_size += ptr->job_size;
+ 
+    queue->num_queued++;
+-   cnd_signal(&queue->has_queued_cond);
++   if (queue->num_queued_waiters > 0)
++      cnd_signal(&queue->has_queued_cond);
+    if (!locked)
+       mtx_unlock(&queue->lock);
+ }
+diff --git a/src/util/u_queue.h b/src/util/u_queue.h
+index 2c12b433994..9b1817c9ce0 100644
+--- a/src/util/u_queue.h
++++ b/src/util/u_queue.h
+@@ -234,6 +234,8 @@ struct util_queue {
+    bool create_threads_on_demand;
+    cnd_t has_queued_cond;
+    cnd_t has_space_cond;
++   int num_queued_waiters;
++   int num_space_waiters;
+    thrd_t *threads;
+    unsigned flags;
+    int num_queued;
