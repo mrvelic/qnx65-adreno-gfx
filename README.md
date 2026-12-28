@@ -14,7 +14,7 @@ Both drivers export drop-in `libEGL.so.1` + `libGLESv2.so.1` shared libraries th
 | [`neon-mem/`](neon-mem/README.md) | Strongly-Ordered/WC-safe ARMv7 NEON `memcpy`/`memset`/`memmove` assembly (statically linked into Mesa & Adreno shim, and buildable as standalone `LD_PRELOAD` `.so`). | `dist/neon-mem/libqnx_neon_mem.so` |
 | [`deqp/`](deqp/) | Opt-in Khronos **dEQP-GLES2 / dEQP-GLES3** (`VK-GL-CTS 3.2.14.0`) source fetcher (`fetch-cts.sh`), cross-build & on-target runner. | `dist/deqp/deqp-qnx-bundle.tar.gz` |
 | [`benchmarks/swap-bench/`](benchmarks/swap-bench/README.md) | Standalone QNX Screen / EGL swapchain pacing & GPU memory stress benchmark (`qnx_swap_bench`). | `dist/benchmarks/qnx_swap_bench` |
-| [`docs/`](docs/) | Adreno 320 hardware architecture notes, optimization blueprints, driver comparison reports, and clean-room stock-driver RE summaries. | — |
+| [`docs/`](docs/) | [QNX 6.5 platform quirks & build guidelines](docs/qnx65-platform-quirks.md), Adreno 320 hardware architecture notes, optimization blueprints, and driver comparison reports. | — |
 
 ## Prerequisites & Toolchain Setup
 
