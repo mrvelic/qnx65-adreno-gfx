@@ -37,7 +37,9 @@ Build and run the non-submitting loader/open/getinfo probe:
 
 ```sh
 make gsl-abi
-./gsl-abi/run-probe.sh
+SSH_TARGET=root@<hu-ip> ./gsl-abi/run-probe.sh
+# or with a custom SSH helper (`<helper> exec <cmd>`):
+# AUDI_SSH=/path/to/helper ./gsl-abi/run-probe.sh
 ```
 
 The runner refuses to start if an existing GSL/RetroArch client is active. The probe performs no

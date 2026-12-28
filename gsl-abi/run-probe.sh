@@ -1,21 +1,43 @@
 #!/usr/bin/env bash
 # Build, deploy, and run the non-submitting GSL ABI probe on the connected HU.
+#
+# Usage:
+#   SSH_TARGET=root@<hu-ip> ./gsl-abi/run-probe.sh [--no-build] [--out <dir>] [probe-args...]
+#   ./gsl-abi/run-probe.sh --target root@<hu-ip> [--no-build] [--out <dir>] [probe-args...]
+#   AUDI_SSH=/path/to/helper ./gsl-abi/run-probe.sh [probe-args...]
+#
+# Optional env:
+#   SSH_TARGET  Standard SSH destination (e.g. root@<hu-ip> or ~/.ssh/config alias).
+#   SSH_OPTS    Extra flags passed to `ssh` (word-split; e.g. "-o HostKeyAlgorithms=+ssh-rsa").
+#   AUDI_SSH    Optional custom SSH wrapper supporting `<helper> exec <cmd>`.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 SSH_SCRIPT="${AUDI_SSH:-}"
+TARGET="${SSH_TARGET:-}"
 BINARY="$ROOT/build/gsl-abi/qnx_gsl_probe"
 REMOTE_BINARY=/tmp/qnx_gsl_probe
 OUT_ROOT="$ROOT/build/gsl-abi/runs"
 build=1
 probe_args=()
 
+usage() {
+   sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+   exit "${1:-0}"
+}
+
 while [ $# -gt 0 ]; do
    case "$1" in
+      -h|--help)
+         usage 0 ;;
       --no-build)
          build=0
          shift ;;
+      --target)
+         [ $# -ge 2 ] || { echo "--target needs an SSH destination (e.g. root@host)" >&2; exit 2; }
+         TARGET="$2"
+         shift 2 ;;
       --out)
          [ $# -ge 2 ] || { echo "--out needs a directory" >&2; exit 2; }
          OUT_ROOT="$2"
@@ -31,24 +53,41 @@ while [ $# -gt 0 ]; do
    esac
 done
 
-[ -n "$SSH_SCRIPT" ] && [ -x "$SSH_SCRIPT" ] || {
-   echo "missing SSH helper: set AUDI_SSH=/path/to/ssh-wrapper (must support '<helper> exec <cmd>')" >&2
-   exit 1
+remote_exec() {
+   local cmd="$1"
+   if [ -n "$SSH_SCRIPT" ]; then
+      "$SSH_SCRIPT" exec "$cmd"
+   else
+      local -a extra_opts=()
+      if [ -n "${SSH_OPTS:-}" ]; then
+         # shellcheck disable=SC2206
+         extra_opts=($SSH_OPTS)
+      fi
+      ssh "${extra_opts[@]}" "$TARGET" "$cmd"
+   fi
 }
+
+if [ -n "$SSH_SCRIPT" ]; then
+   [ -x "$SSH_SCRIPT" ] || { echo "SSH helper is not executable: $SSH_SCRIPT" >&2; exit 1; }
+elif [ -z "$TARGET" ]; then
+   echo "missing target: pass --target root@<hu-ip>, set SSH_TARGET, or set AUDI_SSH=/path/to/helper" >&2
+   exit 1
+fi
+
 if [ "$build" -eq 1 ]; then
    make -C "$ROOT" gsl-abi
 fi
 [ -f "$BINARY" ] || { echo "missing probe binary: $BINARY" >&2; exit 1; }
 
-running_ra="$($SSH_SCRIPT exec 'pidin -P retroarch 2>/dev/null' || true)"
+running_ra="$(remote_exec 'pidin -P retroarch 2>/dev/null' || true)"
 if printf '%s\n' "$running_ra" | grep -q retroarch; then
    echo "RetroArch is running; close it before probing the GSL device." >&2
    exit 1
 fi
 
 echo ">> deploying $REMOTE_BINARY"
-"$SSH_SCRIPT" exec "cat > $REMOTE_BINARY.tmp" < "$BINARY"
-"$SSH_SCRIPT" exec "chmod 755 $REMOTE_BINARY.tmp && mv $REMOTE_BINARY.tmp $REMOTE_BINARY"
+remote_exec "cat > $REMOTE_BINARY.tmp" < "$BINARY"
+remote_exec "chmod 755 $REMOTE_BINARY.tmp && mv $REMOTE_BINARY.tmp $REMOTE_BINARY"
 
 remote_args=""
 for arg in "${probe_args[@]}"; do
@@ -65,7 +104,7 @@ printf '%s\n' "$remote_command" > "$out/remote-command.txt"
 
 echo ">> running non-submitting probe"
 set +e
-"$SSH_SCRIPT" exec "$remote_command" > "$out/probe.log" 2> "$out/probe.stderr"
+remote_exec "$remote_command" > "$out/probe.log" 2> "$out/probe.stderr"
 status=$?
 set -e
 
