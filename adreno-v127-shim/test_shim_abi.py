@@ -21,7 +21,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
 BUILD_DIR = os.environ.get("QFD_SHIM_OUT", os.path.join(ROOT, "dist/adreno-v127-shim"))
-ANDROID_DIR = os.environ.get("QFD_ANDROID_V127_DIR", "")
+ANDROID_DIR = os.environ.get("QFD_ANDROID_V127_DIR", os.path.join(ROOT, "build/adreno-v127-blobs"))
 ANDROID_LIBS = [
     "libadreno_utils.so",
     "libsc-a3xx.so",

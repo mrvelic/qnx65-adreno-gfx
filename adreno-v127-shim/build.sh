@@ -5,9 +5,10 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 OUT="${QFD_SHIM_OUT:-$ROOT/dist/adreno-v127-shim}"
 GEN="$ROOT/build/adreno-v127-shim/gen"
-ANDROID_DIR="${1:-${QFD_ANDROID_V127_DIR:-}}"
-[ -n "$ANDROID_DIR" ] && [ -d "$ANDROID_DIR" ] || {
-   echo "ERROR: set QFD_ANDROID_V127_DIR (or pass path as \$1) to the directory containing Android V@127.0 .so blobs" >&2
+ANDROID_DIR="${1:-${QFD_ANDROID_V127_DIR:-$ROOT/build/adreno-v127-blobs}}"
+[ -n "$ANDROID_DIR" ] && [ -f "$ANDROID_DIR/libGLESv2_adreno.so" ] || {
+   echo "ERROR: Android V@127.0 blobs not found in '$ANDROID_DIR'" >&2
+   echo "       Run ./adreno-v127-shim/fetch-blobs.sh or set QFD_ANDROID_V127_DIR" >&2
    exit 1
 }
 IMAGE="${QFD_TOOLCHAIN_IMAGE:-qnx65-armv7-toolchain:latest}"

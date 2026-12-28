@@ -4,7 +4,8 @@
 #
 # Usage:
 #   ./build.sh mesa         # Build Mesa Freedreno A3xx (libEGL.so.1 + libGLESv2.so.1 + probes)
-#   ./build.sh adreno-shim  # Build Android V@127.0 shim (requires QFD_ANDROID_V127_DIR)
+#   ./build.sh fetch-blobs  # Download & SHA-256 verify Android V@127.0 blobs into build/adreno-v127-blobs/
+#   ./build.sh adreno-shim  # Build Android V@127.0 shim (uses build/adreno-v127-blobs/ or QFD_ANDROID_V127_DIR)
 #   ./build.sh neon-mem     # Build standalone libqnx_neon_mem.so + tests
 #   ./build.sh probes       # Build GSL ABI probe + QFD winsys transport probes
 #   ./build.sh deqp         # Cross-build & package dEQP-GLES2 / dEQP-GLES3
@@ -23,6 +24,10 @@ usage() {
 
 cmd_mesa() {
    bash "$ROOT/mesa-freedreno/build-mesa-qnx.sh"
+}
+
+cmd_fetch_blobs() {
+   bash "$ROOT/adreno-v127-shim/fetch-blobs.sh" "$@"
 }
 
 cmd_adreno_shim() {
@@ -117,10 +122,11 @@ cmd_all() {
    cmd_neon_mem
    cmd_probes
    cmd_swap_bench
-   if [[ -n "${QFD_ANDROID_V127_DIR:-}" && -d "$QFD_ANDROID_V127_DIR" ]]; then
-      cmd_adreno_shim "$QFD_ANDROID_V127_DIR"
+   local blobs_dir="${QFD_ANDROID_V127_DIR:-$ROOT/build/adreno-v127-blobs}"
+   if [[ -f "$blobs_dir/libGLESv2_adreno.so" ]]; then
+      cmd_adreno_shim "$blobs_dir"
    else
-      echo ">> skipping adreno-shim (set QFD_ANDROID_V127_DIR to build Android V@127.0 shim)"
+      echo ">> skipping adreno-shim (run ./build.sh fetch-blobs or set QFD_ANDROID_V127_DIR)"
    fi
 }
 
@@ -128,6 +134,7 @@ cmd="${1:-all}"
 shift || true
 case "$cmd" in
    mesa)        cmd_mesa "$@" ;;
+   fetch-blobs) cmd_fetch_blobs "$@" ;;
    adreno-shim) cmd_adreno_shim "$@" ;;
    neon-mem)    cmd_neon_mem "$@" ;;
    probes)      cmd_probes "$@" ;;

@@ -19,9 +19,17 @@ For full architecture details, Ghidra/REA-verified ABI invariants, dEQP validati
 ## Build & Regression Tests
 
 ```bash
-QFD_ANDROID_V127_DIR=/path/to/v127_blobs ./adreno-v127-shim/build.sh
-QFD_ANDROID_V127_DIR=/path/to/v127_blobs ./adreno-v127-shim/run_tests.sh
+# 1. Fetch & SHA-256 verify the 4 Android V@127.0 blobs from Google's official
+#    AOSP Nexus 7 (flo MOB30X) Qualcomm driver archive into build/adreno-v127-blobs/
+#    (prompts to accept Qualcomm's embedded license, or pass --accept-license)
+./adreno-v127-shim/fetch-blobs.sh
+
+# 2. Cross-build & run ABI + ASan/UBSan regression suite
+./adreno-v127-shim/build.sh
+./adreno-v127-shim/run_tests.sh
 ```
+
+*(Pass a custom directory via `QFD_ANDROID_V127_DIR=/path/to/v127_blobs` to override `build/adreno-v127-blobs/`.)*
 
 Outputs:
 - `dist/adreno-v127-shim/libGLESv2.so.1` (+ `libGLESv2.so` symlink)

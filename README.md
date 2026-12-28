@@ -23,7 +23,7 @@ Both drivers export drop-in `libEGL.so.1` + `libGLESv2.so.1` shared libraries th
   ```sh
   docker build -t qnx65-mesa-builder:gcc15 -f mesa-freedreno/mesa-builder.Dockerfile mesa-freedreno
   ```
-- For the Android `V@127.0` shim: export `QFD_ANDROID_V127_DIR=/path/to/v127_blobs` containing `libadreno_utils.so`, `libsc-a3xx.so`, `libGLESv2_adreno.so`, and `libEGL_adreno.so`.
+- For the Android `V@127.0` shim: fetch the 4 verified Android `.so` payloads directly from Google's official Nexus 7 (`flo`, `MOB30X`) Qualcomm AOSP driver package via `./build.sh fetch-blobs` (displays & prompts for Qualcomm's license, or pass `--accept-license`, saving into gitignored `build/adreno-v127-blobs/`), or point `QFD_ANDROID_V127_DIR` at your own directory containing `libadreno_utils.so`, `libsc-a3xx.so`, `libGLESv2_adreno.so`, and `libEGL_adreno.so`.
 
 ## Quick Start
 
@@ -31,8 +31,9 @@ Both drivers export drop-in `libEGL.so.1` + `libGLESv2.so.1` shared libraries th
 # Build Mesa Freedreno A3xx (libEGL.so.1 + libGLESv2.so.1 + probes)
 ./build.sh mesa
 
-# Build Android V@127.0 shim (requires QFD_ANDROID_V127_DIR)
-QFD_ANDROID_V127_DIR=/path/to/v127_blobs ./build.sh adreno-shim
+# Fetch verified Android V@127.0 blobs (Google AOSP flo MOB30X) & build the shim
+./build.sh fetch-blobs
+./build.sh adreno-shim
 
 # Build NEON mem library, GSL/winsys probes, and swapchain benchmark
 ./build.sh neon-mem
