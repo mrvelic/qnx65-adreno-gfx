@@ -65,6 +65,19 @@ qnx_msaa_enabled(void)
    return (!env || strcmp(env, "0") != 0) ? 1 : 0;
 }
 
+QNX_EGL_HIDDEN int
+qnx_egl_trace_enabled(void)
+{
+   static int cached = -1;
+   int val = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+   if (val < 0) {
+      const char *env = getenv("QFD_EGL_TRACE");
+      val = (env && strcmp(env, "0") != 0 && env[0] != '\0') ? 1 : 0;
+      __atomic_store_n(&cached, val, __ATOMIC_RELEASE);
+   }
+   return val;
+}
+
 QNX_EGL_HIDDEN const struct qnx_egl_config *
 qnx_lookup_config(EGLConfig cfg)
 {
@@ -608,6 +621,15 @@ qnx_egl_ChooseConfig(EGLDisplay dpy_in, const EGLint *attrib_list,
       for (EGLint i = 0; i < out; i++)
          configs[i] = (EGLConfig)matched[i];
       *num_config = out;
+   }
+
+   if (qnx_egl_trace_enabled()) {
+      fprintf(stderr,
+              "qnx_egl_trace: ChooseConfig req(rgba=%d,%d,%d,%d d=%d s=%d samp=%d/%d stype=0x%x rtype=0x%x) -> n_match=%d first_id=%d\n",
+              req.red_size, req.green_size, req.blue_size, req.alpha_size,
+              req.depth_size, req.stencil_size, req.sample_buffers, req.samples,
+              req.surface_type, req.renderable_type, n_match,
+              n_match > 0 ? matched[0]->config_id : -1);
    }
 
    set_error(EGL_SUCCESS);

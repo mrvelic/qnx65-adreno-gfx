@@ -1,0 +1,108 @@
+diff --git a/src/mesa/main/shaderapi.c b/src/mesa/main/shaderapi.c
+index e73f36c3ad7..57520cc1df6 100644
+--- a/src/mesa/main/shaderapi.c
++++ b/src/mesa/main/shaderapi.c
+@@ -119,6 +119,22 @@ static char* load_shader_replacement(struct _shader_replacement *repl)
+ #endif
+ #endif
+ 
++static int
++qfd_shader_trace_level(void)
++{
++   static int level = -1;
++   if (level < 0) {
++      const char *env = getenv("QFD_SHADER_TRACE");
++      if (!env || strcmp(env, "0") == 0)
++         level = 0;
++      else if (strcmp(env, "all") == 0 || strcmp(env, "2") == 0)
++         level = 2;
++      else
++         level = 1;
++   }
++   return level;
++}
++
+ /**
+  * Return mask of GLSL_x flags by examining the MESA_GLSL env var.
+  */
+@@ -1278,6 +1294,13 @@ _mesa_compile_shader(struct gl_context *ctx, struct gl_shader *sh)
+    }
+ 
+    if (!sh->CompileStatus) {
++      if (qfd_shader_trace_level() >= 1) {
++         fprintf(stderr,
++                 "qfd_shader_trace: COMPILE FAIL sh=%u stage=%s log=[%s] src=[%.240s]\n",
++                 sh->Name, _mesa_shader_stage_to_string(sh->Stage),
++                 sh->InfoLog ? sh->InfoLog : "",
++                 sh->Source ? sh->Source : "");
++      }
+       if (ctx->_Shader->Flags & GLSL_DUMP_ON_ERROR) {
+          _mesa_log("GLSL source for %s shader %d:\n",
+                  _mesa_shader_stage_to_string(sh->Stage), sh->Name);
+@@ -1289,6 +1312,9 @@ _mesa_compile_shader(struct gl_context *ctx, struct gl_shader *sh)
+          _mesa_debug(ctx, "Error compiling shader %u:\n%s\n",
+                      sh->Name, sh->InfoLog);
+       }
++   } else if (qfd_shader_trace_level() >= 2) {
++      fprintf(stderr, "qfd_shader_trace: COMPILE OK sh=%u stage=%s\n",
++              sh->Name, _mesa_shader_stage_to_string(sh->Stage));
+    }
+ }
+ 
+@@ -1440,10 +1466,27 @@ link_program(struct gl_context *ctx, struct gl_shader_program *shProg,
+                      &params);
+    }
+ 
+-   if (shProg->data->LinkStatus == LINKING_FAILURE &&
+-       (ctx->_Shader->Flags & GLSL_REPORT_ERRORS)) {
+-      _mesa_debug(ctx, "Error linking program %u:\n%s\n",
+-                  shProg->Name, shProg->data->InfoLog);
++   if (shProg->data->LinkStatus == LINKING_FAILURE) {
++      if (qfd_shader_trace_level() >= 1) {
++         fprintf(stderr,
++                 "qfd_shader_trace: LINK FAIL prog=%u nsh=%u log=[%s]\n",
++                 shProg->Name, shProg->NumShaders,
++                 shProg->data->InfoLog ? shProg->data->InfoLog : "");
++         for (unsigned i = 0; i < shProg->NumShaders; i++) {
++            struct gl_shader *s = shProg->Shaders[i];
++            fprintf(stderr,
++                    "qfd_shader_trace:   attached sh=%u stage=%s compiled=%d src=[%.200s]\n",
++                    s->Name, _mesa_shader_stage_to_string(s->Stage),
++                    (int)s->CompileStatus, s->Source ? s->Source : "");
++         }
++      }
++      if (ctx->_Shader->Flags & GLSL_REPORT_ERRORS) {
++         _mesa_debug(ctx, "Error linking program %u:\n%s\n",
++                     shProg->Name, shProg->data->InfoLog);
++      }
++   } else if (qfd_shader_trace_level() >= 2) {
++      fprintf(stderr, "qfd_shader_trace: LINK OK prog=%u nsh=%u\n",
++              shProg->Name, shProg->NumShaders);
+    }
+ 
+    _mesa_update_vertex_processing_mode(ctx);
+@@ -2428,6 +2471,11 @@ _mesa_ShaderBinary(GLint n, const GLuint* shaders, GLenum binaryformat,
+       return;
+    }
+ 
++   if (qfd_shader_trace_level() >= 1) {
++      fprintf(stderr,
++              "qfd_shader_trace: ShaderBinary UNSUPPORTED n=%d fmt=0x%x len=%d\n",
++              n, (unsigned)binaryformat, (int)length);
++   }
+    _mesa_error(ctx, GL_INVALID_ENUM, "glShaderBinary(format)");
+ }
+ 
+@@ -2524,6 +2572,12 @@ _mesa_ProgramBinary(GLuint program, GLenum binaryFormat,
+        * allowable for [this] command, an INVALID_ENUM error is generated."
+        */
+       shProg->data->LinkStatus = LINKING_FAILURE;
++      if (qfd_shader_trace_level() >= 1) {
++         fprintf(stderr,
++                 "qfd_shader_trace: ProgramBinary UNSUPPORTED prog=%u fmt=0x%x len=%d num_fmts=%u\n",
++                 program, (unsigned)binaryFormat, (int)length,
++                 (unsigned)ctx->Const.NumProgramBinaryFormats);
++      }
+       _mesa_error(ctx, GL_INVALID_ENUM, "glProgramBinary");
+    } else {
+       _mesa_program_binary(ctx, shProg, binaryFormat, binary, length);

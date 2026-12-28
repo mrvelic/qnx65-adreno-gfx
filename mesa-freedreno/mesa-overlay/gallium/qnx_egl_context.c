@@ -91,6 +91,11 @@ qnx_egl_CreateContext(EGLDisplay dpy_in, EGLConfig config,
       if (ne && strcmp(ne, "1") == 0)
          attribs.flags |= ST_CONTEXT_FLAG_NO_ERROR;
    }
+   {
+      const char *re = getenv("QFD_RELAXED_ES");
+      if (re && strcmp(re, "1") == 0)
+         attribs.options.allow_glsl_relaxed_es = true;
+   }
    qnx_init_visual_for_config(&attribs.visual, cfg);
 
    ctx->st = st_api_create_context(&dpy->fscreen, &attribs, &st_err,
@@ -117,6 +122,11 @@ qnx_egl_CreateContext(EGLDisplay dpy_in, EGLConfig config,
          fprintf(stderr, "qnx_egl: glthread enabled=%d\n",
                  ctx->st->ctx->GLThread.enabled ? 1 : 0);
       }
+   }
+   if (qnx_egl_trace_enabled()) {
+      fprintf(stderr,
+              "qnx_egl_trace: CreateContext ver=%d.%d cfg=%d share=%p -> ctx=%p\n",
+              client_ver, minor_ver, cfg->config_id, (void *)share, (void *)ctx);
    }
    set_error(EGL_SUCCESS);
    return (EGLContext)ctx;
@@ -168,6 +178,11 @@ qnx_egl_MakeCurrent(EGLDisplay dpy_in, EGLSurface draw_in,
    if (!ctx && !g_cur_ctx) {
       g_cur_draw = NULL;
       g_cur_read = NULL;
+      if (qnx_egl_trace_enabled()) {
+         fprintf(stderr,
+                 "qnx_egl_trace: MakeCurrent(unbind-noop) draw=%p read=%p ctx=%p -> TRUE\n",
+                 (void *)draw, (void *)read, (void *)ctx);
+      }
       set_error(EGL_SUCCESS);
       return EGL_TRUE;
    }
@@ -175,12 +190,22 @@ qnx_egl_MakeCurrent(EGLDisplay dpy_in, EGLSurface draw_in,
    if (!st_api_make_current(ctx ? ctx->st : NULL,
                             draw ? &draw->base : NULL,
                             read ? &read->base : NULL)) {
+      if (qnx_egl_trace_enabled()) {
+         fprintf(stderr,
+                 "qnx_egl_trace: MakeCurrent draw=%p read=%p ctx=%p -> BAD_MATCH\n",
+                 (void *)draw, (void *)read, (void *)ctx);
+      }
       set_error(EGL_BAD_MATCH);
       return EGL_FALSE;
    }
    g_cur_ctx = ctx;
    g_cur_draw = draw;
    g_cur_read = read;
+   if (qnx_egl_trace_enabled()) {
+      fprintf(stderr,
+              "qnx_egl_trace: MakeCurrent draw=%p read=%p ctx=%p -> TRUE\n",
+              (void *)draw, (void *)read, (void *)ctx);
+   }
 #ifdef __QNXNTO__
    if (ctx) {
       static __thread int render_cpu_applied = 0;

@@ -65,6 +65,10 @@ description: >-
 | `QFD_WC_REMAP` | `1` | `0x441` Write-Combining BO/ringbuffer alias (auto-falls back if unprivileged; `0` disables; `QFD_WC_DEBUG=1` logs remap status) |
 | `QFD_*_CPU` (`RENDER`/`GLTHREAD`/`SUBQ`/`SWAP`) | `-1` | Opt-in CPU pinning (keep `-1` default to avoid QNX `RUNMASK` inheritance) |
 | `QFD_BATCH_FENCE_LAZY` | `0` | Opt-in lazy per-batch `fd_pipe_fence_create` on A3xx |
+| `QFD_PROGRAM_BINARY` | `0` | Opt-in Mesa program binaries (`0` hides `GL_OES_get_program_binary` / `NumProgramBinaryFormats=0` on QNX so Qualcomm-binary clients fall back cleanly to GLSL + `foz_db`) |
+| `QFD_RELAXED_ES` | `0` | Opt-in Mesa `allow_glsl_relaxed_es` (relaxes GLSL ES 1.00 cross-stage uniform precision mismatch and mixed ES versions) |
+| `QFD_EGL_TRACE` | `0` | Log EGL config/surface/context/make-current/swap calls to `stderr` |
+| `QFD_SHADER_TRACE` | `0` | Log release-build GLSL compile/link/binary failures directly to `stderr` (`1` = failures, `all`/`2` = all compiles/links) |
 
 ## 4. Profiling & Symbolization Notes
 - Unstripped ELF symbols matching deployed basenames (`libGLESv2.so.1`, `libEGL.so.1`) are automatically mirrored to `dist/symbols/` alongside `dist/mesa-freedreno/*.debug` on every `make mesa` build for off-target profiler symbolization (`addr2line` / sampling profilers keyed by on-target basename).

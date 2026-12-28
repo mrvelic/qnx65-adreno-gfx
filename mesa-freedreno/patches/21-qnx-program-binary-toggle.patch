@@ -1,0 +1,61 @@
+diff --git a/src/mesa/main/consts_exts.h b/src/mesa/main/consts_exts.h
+index b25923eb0f7..98bee9999fd 100644
+--- a/src/mesa/main/consts_exts.h
++++ b/src/mesa/main/consts_exts.h
+@@ -294,6 +294,7 @@ struct gl_extensions
+    GLboolean TDFX_texture_compression_FXT1;
+    GLboolean OES_EGL_image;
+    GLboolean OES_draw_texture;
++   GLboolean OES_get_program_binary;
+    GLboolean OES_depth_texture_cube_map;
+    GLboolean OES_EGL_image_external;
+    GLboolean OES_texture_3D;
+diff --git a/src/mesa/main/extensions_table.h b/src/mesa/main/extensions_table.h
+index ecfc6cde90c..9ec55dd75cc 100644
+--- a/src/mesa/main/extensions_table.h
++++ b/src/mesa/main/extensions_table.h
+@@ -471,7 +471,7 @@ EXT(OES_fixed_point                         , dummy_true
+ EXT(OES_framebuffer_object                  , dummy_true                             ,  x ,  x , ES1,  x , 2005)
+ EXT(OES_geometry_point_size                 , OES_geometry_shader                    ,  x ,  x ,  x ,  31, 2015)
+ EXT(OES_geometry_shader                     , OES_geometry_shader                    ,  x ,  x ,  x ,  31, 2015)
+-EXT(OES_get_program_binary                  , dummy_true                             ,  x ,  x ,  x , ES2, 2008)
++EXT(OES_get_program_binary                  , OES_get_program_binary                 ,  x ,  x ,  x , ES2, 2008)
+ EXT(OES_gpu_shader5                         , ARB_gpu_shader5                        ,  x ,  x ,  x ,  31, 2014)
+ EXT(OES_mapbuffer                           , dummy_true                             ,  x ,  x , ES1, ES2, 2005)
+ EXT(OES_packed_depth_stencil                , dummy_true                             ,  x ,  x , ES1, ES2, 2007)
+diff --git a/src/mesa/state_tracker/st_extensions.c b/src/mesa/state_tracker/st_extensions.c
+index cbc42a3087e..8c8f10c26f3 100644
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -480,8 +480,22 @@ void st_init_limits(struct pipe_screen *screen,
+    c->GLSLFrontFacingIsSysVal =
+       screen->caps.fs_face_is_integer_sysval;
+ 
+-   /* GL_ARB_get_program_binary */
+-   if (screen->get_disk_shader_cache && screen->get_disk_shader_cache(screen))
++   /* GL_ARB_get_program_binary / GL_OES_get_program_binary */
++#ifdef __QNXNTO__
++   /* QNX/MHI2Q clients (e.g. Kanzi HMI, displaymanager) ship precompiled
++    * Qualcomm Adreno program binaries and abort shader loading on
++    * GL_INVALID_ENUM when GL_OES_get_program_binary / NumProgramBinaryFormats
++    * is advertised. Default disabled on QNX so clients fall back cleanly to
++    * GLSL source + Mesa's foz_db disk shader cache; set QFD_PROGRAM_BINARY=1
++    * to re-enable Mesa program binaries. */
++   const char *pb_env = getenv("QFD_PROGRAM_BINARY");
++   bool allow_program_binary = (pb_env && strcmp(pb_env, "1") == 0);
++#else
++   const char *pb_env = getenv("QFD_PROGRAM_BINARY");
++   bool allow_program_binary = (!pb_env || strcmp(pb_env, "0") != 0);
++#endif
++   if (allow_program_binary &&
++       screen->get_disk_shader_cache && screen->get_disk_shader_cache(screen))
+       c->NumProgramBinaryFormats = 1;
+    /* GL_ARB_gl_spirv */
+    if (screen->caps.gl_spirv &&
+@@ -1877,4 +1891,6 @@ void st_init_extensions(struct pipe_screen *screen,
+       extensions->NV_copy_depth_to_color = true;
+    if (screen->caps.device_protected_surface || screen->caps.device_protected_context)
+       extensions->EXT_protected_textures = true;
++
++   extensions->OES_get_program_binary = (consts->NumProgramBinaryFormats > 0);
+ }

@@ -315,6 +315,11 @@ qnx_egl_SwapBuffers(EGLDisplay dpy_in, EGLSurface surface)
       return EGL_FALSE;
    }
    if (surf->is_pixmap) {
+      if (qnx_egl_trace_enabled()) {
+         fprintf(stderr,
+                 "qnx_egl_trace: SwapBuffers(pixmap) surf=%p ctx=%p\n",
+                 (void *)surf, (void *)g_cur_ctx);
+      }
       if (g_cur_ctx && g_cur_ctx->st) {
          qnx_finish_cur_glthread();
          qnx_surface_flush_front(g_cur_ctx->st, &surf->base,
@@ -323,7 +328,12 @@ qnx_egl_SwapBuffers(EGLDisplay dpy_in, EGLSurface surface)
       set_error(EGL_SUCCESS);
       return EGL_TRUE;
    }
-   if (surf->is_pbuffer || !g_cur_ctx || !g_cur_ctx->st) {
+   if (surf->is_pbuffer) {
+      if (qnx_egl_trace_enabled()) {
+         fprintf(stderr,
+                 "qnx_egl_trace: SwapBuffers(pbuffer-noop) surf=%p ctx=%p\n",
+                 (void *)surf, (void *)g_cur_ctx);
+      }
       set_error(EGL_SUCCESS);
       return EGL_TRUE;
    }
@@ -331,19 +341,37 @@ qnx_egl_SwapBuffers(EGLDisplay dpy_in, EGLSurface surface)
    pscreen = dpy->fscreen.screen;
    idx = surf->cur_idx;
 
-   if (g_cur_ctx->st->ctx && g_cur_ctx->st->ctx->GLThread.enabled)
-      _mesa_glthread_finish(g_cur_ctx->st->ctx);
+   if (qnx_egl_trace_enabled()) {
+      static unsigned swap_seq = 0;
+      unsigned n = __atomic_add_fetch(&swap_seq, 1, __ATOMIC_RELAXED);
+      if (n <= 8 || (n % 120u) == 0u) {
+         fprintf(stderr,
+                 "qnx_egl_trace: SwapBuffers #%u surf=%p ctx=%p cur_draw=%p idx=%u async=%d\n",
+                 n, (void *)surf, (void *)g_cur_ctx, (void *)g_cur_draw, idx,
+                 surf->swap_thread_started);
+      }
+   }
 
-   /* Flush the active context FIRST so st_context_flush() returns the real
-    * GPU fence for the batch that rendered color_rscs[idx]. Calling
-    * pipe->flush_resource() first cleared ctx->batch without updating
-    * ctx->last_fence, causing st_context_flush() to return the previous
-    * frame's already-retired fence and post before the GPU finished! */
-   st_context_flush(g_cur_ctx->st, ST_FLUSH_FRONT | ST_FLUSH_END_OF_FRAME,
-                    &fence, qnx_swap_before_flush_cb, surf);
-   if (surf->color_rscs[idx] && g_cur_ctx->st->pipe->flush_resource)
-      g_cur_ctx->st->pipe->flush_resource(g_cur_ctx->st->pipe,
-                                          surf->color_rscs[idx]);
+   /* Per EGL 1.4, eglSwapBuffers implicitly flushes the calling thread's
+    * current context if one is bound, and still posts a window surface even
+    * when no context is currently bound (e.g. client unbound before swap). */
+   if (g_cur_ctx && g_cur_ctx->st) {
+      if (g_cur_ctx->st->ctx && g_cur_ctx->st->ctx->GLThread.enabled)
+         _mesa_glthread_finish(g_cur_ctx->st->ctx);
+
+      /* Flush the active context FIRST so st_context_flush() returns the real
+       * GPU fence for the batch that rendered color_rscs[idx]. Calling
+       * pipe->flush_resource() first cleared ctx->batch without updating
+       * ctx->last_fence, causing st_context_flush() to return the previous
+       * frame's already-retired fence and post before the GPU finished! */
+      st_context_flush(g_cur_ctx->st, ST_FLUSH_FRONT | ST_FLUSH_END_OF_FRAME,
+                       &fence,
+                       (g_cur_draw == surf) ? qnx_swap_before_flush_cb : NULL,
+                       surf);
+      if (surf->color_rscs[idx] && g_cur_ctx->st->pipe->flush_resource)
+         g_cur_ctx->st->pipe->flush_resource(g_cur_ctx->st->pipe,
+                                             surf->color_rscs[idx]);
+   }
 
    if (surf->swap_thread_started) {
       static int logged_defer = 0;
@@ -409,7 +437,8 @@ qnx_egl_SwapBuffers(EGLDisplay dpy_in, EGLSurface surface)
 
       surf->cur_idx = next_idx;
       p_atomic_inc(&surf->base.stamp);
-      st_context_invalidate_state(g_cur_ctx->st, ST_INVALIDATE_FB_STATE);
+      if (g_cur_ctx && g_cur_ctx->st)
+         st_context_invalidate_state(g_cur_ctx->st, ST_INVALIDATE_FB_STATE);
 
       set_error(EGL_SUCCESS);
       return EGL_TRUE;
@@ -433,12 +462,15 @@ qnx_egl_SwapBuffers(EGLDisplay dpy_in, EGLSurface surface)
          pscreen->fence_reference(pscreen, &surf->buf_fences[idx], fence);
          pscreen->fence_reference(pscreen, &fence, NULL);
       } else {
-         pscreen->fence_finish(pscreen, g_cur_ctx->st->pipe, fence, 5000000000ULL);
+         struct pipe_context *pipe =
+            (g_cur_ctx && g_cur_ctx->st) ? g_cur_ctx->st->pipe : NULL;
+         pscreen->fence_finish(pscreen, pipe, fence, 5000000000ULL);
          pscreen->fence_reference(pscreen, &fence, NULL);
       }
    }
 
-   if (!surf->zero_copy && surf->color_rscs[idx] && surf->screen_vaddrs[idx]) {
+   if (!surf->zero_copy && g_cur_ctx && g_cur_ctx->st &&
+       surf->color_rscs[idx] && surf->screen_vaddrs[idx]) {
       struct pipe_transfer *xfer = NULL;
       uint8_t *src = pipe_texture_map(g_cur_ctx->st->pipe,
                                       surf->color_rscs[idx], 0, 0,
@@ -496,7 +528,9 @@ qnx_egl_SwapBuffers(EGLDisplay dpy_in, EGLSurface surface)
       }
       surf->cur_idx = next_idx;
       if (async_swap && surf->buf_fences[next_idx]) {
-         pscreen->fence_finish(pscreen, g_cur_ctx->st->pipe,
+         struct pipe_context *pipe =
+            (g_cur_ctx && g_cur_ctx->st) ? g_cur_ctx->st->pipe : NULL;
+         pscreen->fence_finish(pscreen, pipe,
                                surf->buf_fences[next_idx], 5000000000ULL);
          pscreen->fence_reference(pscreen, &surf->buf_fences[next_idx], NULL);
       }
@@ -505,7 +539,8 @@ qnx_egl_SwapBuffers(EGLDisplay dpy_in, EGLSurface surface)
        * the new back buffer even if no glBindFramebuffer(0) happens
        * (dri_drawable.c does the same). Without this, PPSSPP kept drawing into
        * the old buffer while a stale Screen buffer got posted. */
-      st_context_invalidate_state(g_cur_ctx->st, ST_INVALIDATE_FB_STATE);
+      if (g_cur_ctx && g_cur_ctx->st)
+         st_context_invalidate_state(g_cur_ctx->st, ST_INVALIDATE_FB_STATE);
    }
 
    qnx_surface_check_resize(surf);

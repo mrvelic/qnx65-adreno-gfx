@@ -304,7 +304,7 @@ struct st_context {
 };
 
 struct st_config_options {
-   int dummy;
+   bool allow_glsl_relaxed_es;
 };
 
 struct st_context_attribs {
@@ -590,6 +590,7 @@ extern QNX_EGL_HIDDEN __thread struct qnx_egl_surface *g_cur_read;
  * dynamic symbol table next to the qnx_egl_* exports. */
 QNX_EGL_HIDDEN void set_error(EGLint err);
 QNX_EGL_HIDDEN int qnx_msaa_enabled(void);
+QNX_EGL_HIDDEN int qnx_egl_trace_enabled(void);
 QNX_EGL_HIDDEN const struct qnx_egl_config *qnx_lookup_config(EGLConfig cfg);
 static inline int
 qnx_is_valid_config(EGLConfig cfg)
