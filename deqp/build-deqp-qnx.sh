@@ -11,7 +11,6 @@ MESA_INCLUDE="${QFD_MESA_SRC:-$ROOT/build/mesa-freedreno-src}/include"
 MESA_LIBS="${QFD_MESA_ARTIFACTS:-$ROOT/dist/mesa-freedreno}"
 CMAKE_VER="3.28.6"
 CMAKE_DIR="$WORK/cmake-${CMAKE_VER}-linux-x86_64"
-CTS_TAG="opengl-es-cts-3.2.14.0"
 
 [[ -d "$MESA_INCLUDE/EGL" ]] || { echo "ERROR: missing $MESA_INCLUDE/EGL (run build-mesa-qnx.sh first)" >&2; exit 1; }
 [[ -f "$MESA_LIBS/libEGL.so.1" ]] || { echo "ERROR: missing $MESA_LIBS/libEGL.so.1 (run build-mesa-qnx.sh first)" >&2; exit 1; }
@@ -59,21 +58,21 @@ build_dep /work/deps-src/libpng libpng
 "
 fi
 
-# 3. Stage VK-GL-CTS 3.2.14.0 from the third_party/vk-gl-cts submodule into $WORK/cts
-#    (keeps the submodule tree completely clean while applying the QNX GLES-only patch)
-SUBMOD="$ROOT/third_party/vk-gl-cts"
-if [[ ! -f "$SUBMOD/CMakeLists.txt" ]]; then
-   echo ">> initializing shallow submodule third_party/vk-gl-cts..."
-   git -C "$ROOT" submodule update --init --depth 1 third_party/vk-gl-cts
+# 3. Fetch pinned VK-GL-CTS 3.2.14.0 source via fetch-cts.sh and apply QNX GLES-only patch
+CTS_DIR="$WORK/cts"
+"$HERE/fetch-cts.sh" "$CTS_DIR"
+PATCH="$HERE/vk-gl-cts-3.2.14.0-qnx-gles-only.patch"
+if git -C "$CTS_DIR" apply --reverse --check "$PATCH" >/dev/null 2>&1; then
+   echo ">> QNX GLES-only patch already applied in $CTS_DIR"
+elif git -C "$CTS_DIR" diff --quiet; then
+   echo ">> applying QNX GLES-only patch to $CTS_DIR..."
+   git -C "$CTS_DIR" apply "$PATCH"
+else
+   echo "ERROR: $CTS_DIR has unexpected local modifications; inspect or remove $CTS_DIR" >&2
+   exit 1
 fi
-if [[ ! -d "$WORK/cts" ]]; then
-   echo ">> staging VK-GL-CTS $CTS_TAG into $WORK/cts and applying patch..."
-   mkdir -p "$WORK/cts"
-   tar -C "$SUBMOD" --exclude=.git -cf - . | tar -C "$WORK/cts" -xf -
-   patch -d "$WORK/cts" -p1 < "$HERE/vk-gl-cts-3.2.14.0-qnx-gles-only.patch"
-fi
-mkdir -p "$WORK/cts/targets/qnx-mib2q"
-cp "$HERE/targets/qnx-mib2q/"* "$WORK/cts/targets/qnx-mib2q/"
+mkdir -p "$CTS_DIR/targets/qnx-mib2q"
+cp "$HERE/targets/qnx-mib2q/"* "$CTS_DIR/targets/qnx-mib2q/"
 
 # 4. Configure, build, and strip deqp-gles2 & deqp-gles3
 docker run --rm --platform=linux/amd64 --user "$(id -u):$(id -g)" -e HOME=/tmp \

@@ -107,16 +107,17 @@ isolation, `eglQueryString(EGL_NO_DISPLAY)` (`EGL_BAD_DISPLAY`), and
 `eglDestroySurface` while current.
 
 ### 4. Khronos dEQP (`deqp-gles2` / `deqp-gles3`)
-Reproducible build recipe and HU runner live under `deqp/`:
-- Uses the shallow git submodule `third_party/vk-gl-cts` pinned to `VK-GL-CTS`
-  tag `opengl-es-cts-3.2.14.0` (staged and patched into gitignored
-  `build/deqp-qnx/cts` during build so the submodule stays clean), with custom
-  pbuffer platform `targets/qnx-mib2q/` and `vk-gl-cts-3.2.14.0-qnx-gles-only.patch`.
+Opt-in reproducible build recipe and HU runner live under `deqp/`:
+- Fetches `VK-GL-CTS` tag `opengl-es-cts-3.2.14.0` (pinned commit
+  `ed5729a4e50de78f577cc043627aef93af8f16f6`) on demand into gitignored
+  `build/deqp-qnx/cts` via `deqp/fetch-cts.sh`, with custom pbuffer platform
+  `targets/qnx-mib2q/` and `vk-gl-cts-3.2.14.0-qnx-gles-only.patch`.
 - Links with `-static-libstdc++ -static-libgcc` to avoid a QNX 6.5 `ldqnx.so.2`
   `R_ARM_COPY` SIGSEGV on `std::cout`.
-- Init submodule (optional; `build-deqp-qnx.sh` auto-inits if absent):
-  `git submodule update --init --depth 1 third_party/vk-gl-cts`
-- Build & package: `./deqp/build-deqp-qnx.sh`
+- Fetch source only (optional; `build-deqp-qnx.sh` invokes this automatically):
+  `./build.sh fetch-deqp` (or `./deqp/fetch-cts.sh`)
+- Build & package (opt-in; skipped by `./build.sh all` unless `--with-deqp`):
+  `./build.sh deqp` (or `./deqp/build-deqp-qnx.sh`)
 - Run on HU (per-branch to stay under the 116 MB free RAM budget):
   `QFD_GL_LIB_DIR=/ramdisk/mesa_new /fs/sda0/deqp/run-deqp.sh smoke` / `gles2` / `gles3`.
 

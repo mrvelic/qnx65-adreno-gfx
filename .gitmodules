@@ -1,4 +1,0 @@
-[submodule "third_party/vk-gl-cts"]
-	path = third_party/vk-gl-cts
-	url = https://github.com/KhronosGroup/VK-GL-CTS.git
-	shallow = true

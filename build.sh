@@ -8,17 +8,18 @@
 #   ./build.sh adreno-shim  # Build Android V@127.0 shim (uses build/adreno-v127-blobs/ or QFD_ANDROID_V127_DIR)
 #   ./build.sh neon-mem     # Build standalone libqnx_neon_mem.so + tests
 #   ./build.sh probes       # Build GSL ABI probe + QFD winsys transport probes
-#   ./build.sh deqp         # Cross-build & package dEQP-GLES2 / dEQP-GLES3
+#   ./build.sh fetch-deqp   # Fetch & verify VK-GL-CTS 3.2.14.0 source into build/deqp-qnx/cts
+#   ./build.sh deqp         # Opt-in: fetch CTS & cross-build/package dEQP-GLES2 / dEQP-GLES3
 #   ./build.sh swap-bench   # Cross-build qnx_swap_bench
 #   ./build.sh test         # Run host regression suites (+ QEMU smoke if available)
 #   ./build.sh package      # Create dist/qnx-adreno-gfx-mesa-<rev>.tar.gz consumer tarball
-#   ./build.sh all          # Build mesa + neon-mem + probes + swap-bench (+ adreno-shim if QFD_ANDROID_V127_DIR set)
+#   ./build.sh all [--with-deqp] # Build core stack (+ adreno-shim if blobs present; dEQP opt-in)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
-   sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+   sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
    exit 2
 }
 
@@ -41,6 +42,10 @@ cmd_neon_mem() {
 cmd_probes() {
    bash "$ROOT/gsl-abi/build-probe.sh"
    bash "$ROOT/mesa-freedreno/build-qnx.sh"
+}
+
+cmd_fetch_deqp() {
+   bash "$ROOT/deqp/fetch-cts.sh" "$@"
 }
 
 cmd_deqp() {
@@ -118,6 +123,19 @@ cmd_package() {
 }
 
 cmd_all() {
+   local with_deqp="${QFD_BUILD_DEQP:-0}"
+   while [[ $# -gt 0 ]]; do
+      case "$1" in
+         --with-deqp)
+            with_deqp=1
+            shift
+            ;;
+         *)
+            echo "error: unknown option for 'all': '$1'" >&2
+            usage
+            ;;
+      esac
+   done
    cmd_mesa
    cmd_neon_mem
    cmd_probes
@@ -127,6 +145,11 @@ cmd_all() {
       cmd_adreno_shim "$blobs_dir"
    else
       echo ">> skipping adreno-shim (run ./build.sh fetch-blobs or set QFD_ANDROID_V127_DIR)"
+   fi
+   if [[ "$with_deqp" == "1" ]]; then
+      cmd_deqp
+   else
+      echo ">> skipping dEQP (opt-in: run ./build.sh deqp, ./build.sh all --with-deqp, or set QFD_BUILD_DEQP=1)"
    fi
 }
 
@@ -138,6 +161,7 @@ case "$cmd" in
    adreno-shim) cmd_adreno_shim "$@" ;;
    neon-mem)    cmd_neon_mem "$@" ;;
    probes)      cmd_probes "$@" ;;
+   fetch-deqp)  cmd_fetch_deqp "$@" ;;
    deqp)        cmd_deqp "$@" ;;
    swap-bench)  cmd_swap_bench "$@" ;;
    test)        cmd_test "$@" ;;

@@ -12,7 +12,7 @@ Both drivers export drop-in `libEGL.so.1` + `libGLESv2.so.1` shared libraries th
 | [`adreno-v127-shim/`](adreno-v127-shim/README.md) | **Android Adreno 320 `V@127.0` shim** (in-process ARMv7 ELF loader, Bionic/POSIX/C++ ABI bridge, KGSL↔QNX GSL translator, native QNX Screen subdriver). Requires user-supplied Android `V@127.0` `.so` blobs via `QFD_ANDROID_V127_DIR`. | `dist/adreno-v127-shim/{libEGL.so.1,libGLESv2.so.1}` |
 | [`gsl-abi/`](gsl-abi/README.md) | Clean-room QNX `libGSLUser.so` ABI definitions (`qnx_gsl_abi.h`) and non-submitting device probe. | `build/gsl-abi/qnx_gsl_probe` |
 | [`neon-mem/`](neon-mem/README.md) | Strongly-Ordered/WC-safe ARMv7 NEON `memcpy`/`memset`/`memmove` assembly (statically linked into Mesa & Adreno shim, and buildable as standalone `LD_PRELOAD` `.so`). | `dist/neon-mem/libqnx_neon_mem.so` |
-| [`deqp/`](deqp/) | Reproducible Khronos **dEQP-GLES2 / dEQP-GLES3** (`VK-GL-CTS 3.2.14.0`) cross-build & on-target runner (`third_party/vk-gl-cts` submodule). | `dist/deqp/deqp-qnx-bundle.tar.gz` |
+| [`deqp/`](deqp/) | Opt-in Khronos **dEQP-GLES2 / dEQP-GLES3** (`VK-GL-CTS 3.2.14.0`) source fetcher (`fetch-cts.sh`), cross-build & on-target runner. | `dist/deqp/deqp-qnx-bundle.tar.gz` |
 | [`benchmarks/swap-bench/`](benchmarks/swap-bench/README.md) | Standalone QNX Screen / EGL swapchain pacing & GPU memory stress benchmark (`qnx_swap_bench`). | `dist/benchmarks/qnx_swap_bench` |
 | [`docs/`](docs/) | Adreno 320 hardware architecture notes, optimization blueprints, driver comparison reports, and clean-room stock-driver RE summaries. | — |
 
@@ -39,6 +39,10 @@ Both drivers export drop-in `libEGL.so.1` + `libGLESv2.so.1` shared libraries th
 ./build.sh neon-mem
 ./build.sh probes
 ./build.sh swap-bench
+
+# Opt-in: fetch pinned VK-GL-CTS 3.2.14.0 source & cross-build dEQP-GLES2/3
+# (not built by `./build.sh all` unless `--with-deqp` or `QFD_BUILD_DEQP=1` is set)
+./build.sh deqp
 
 # Run host regression tests (mock-GSL, shim ABI + ASan/UBSan, Unicorn NEON)
 ./build.sh test
