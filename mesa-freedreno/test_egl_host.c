@@ -865,7 +865,8 @@ test_display_refcount_and_concurrency(void)
    /* Failed fd_screen_create must leave display uninitialized cleanly */
    g_fail_fd_screen_create = true;
    dpy = eglGetDisplay((EGLNativeDisplayType)(uintptr_t)0x1234u);
-   CHECK_EQ_PTR(g_default_dpy.native_display, (void *)(uintptr_t)0x1234u);
+   CHECK_EQ_PTR((void *)(uintptr_t)g_default_dpy.native_display,
+                (void *)(uintptr_t)0x1234u);
    CHECK_EQ_INT(eglInitialize(dpy, &maj, &min), EGL_FALSE);
    CHECK_EQ_INT(eglGetError(), EGL_NOT_INITIALIZED);
    CHECK_EQ_INT(g_default_dpy.init_count, 0);

@@ -25,8 +25,12 @@ qnx_bo_cpu_prep(struct fd_bo *bo, struct fd_pipe *pipe, uint32_t op)
    if (op & FD_BO_PREP_READ) {
       /* Uncached / write-combining GSL BOs need only a data memory barrier;
        * sending gsl_memory_cacheoperation(INVALIDATE) triggers munlock +
-       * msync(MS_CACHE_ONLY|MS_INVALIDATE) including a full I-cache flush. */
-      if ((qfd_bo_alloc_flags(qbo->transport) & QFD_MEMFLAGS_CACHED_BIT) == 0u) {
+       * msync(MS_CACHE_ONLY|MS_INVALIDATE) including a full I-cache flush.
+       * External SMMU-imported buffers (e.g. QNX Screen swapchain buffers)
+       * skip WC remapping and remain CPU-cached as mapped by libscreen, so
+       * they MUST invalidate CPU cache lines before readback. */
+      if ((qfd_bo_alloc_flags(qbo->transport) & QFD_MEMFLAGS_CACHED_BIT) == 0u &&
+          !qfd_bo_is_external(qbo->transport)) {
 #if defined(__ARM_ARCH_7A__) || defined(__ARM_ARCH_7__)
          __asm__ __volatile__("dmb" ::: "memory");
 #else

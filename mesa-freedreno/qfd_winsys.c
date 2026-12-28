@@ -700,6 +700,11 @@ uint32_t qfd_bo_alloc_flags(const qfd_bo_t *bo)
    return bo != NULL ? bo->alloc_flags : 0;
 }
 
+int qfd_bo_is_external(const qfd_bo_t *bo)
+{
+   return (bo != NULL && bo->is_external != 0) ? 1 : 0;
+}
+
 static int qfd_range_valid(const qfd_bo_t *bo, uint32_t offset,
                            uint32_t size)
 {

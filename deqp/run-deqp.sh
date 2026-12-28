@@ -34,7 +34,7 @@ run_branch() {
    rc=0
    (
       cd "$DEQP_DIR/bin"
-      "$bin" --deqp-surface-type=pbuffer --deqp-surface-width=256 --deqp-surface-height=256 --deqp-log-filename="$log" "--deqp-case=$pattern"
+      "$bin" --deqp-surface-type=pbuffer --deqp-surface-width=256 --deqp-surface-height=256 --deqp-gl-config-name=rgba8888d24s8 --deqp-log-filename="$log" "--deqp-case=$pattern"
    ) || rc=$?
    echo "--- [$mod] $name rc=$rc log=$log ---"
    return "$rc"

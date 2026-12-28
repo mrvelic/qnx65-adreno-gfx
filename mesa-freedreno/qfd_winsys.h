@@ -135,6 +135,7 @@ uint32_t qfd_bo_gpuaddr(const qfd_bo_t *bo);
 uint32_t qfd_bo_size(const qfd_bo_t *bo);
 uint64_t qfd_bo_flags(const qfd_bo_t *bo);
 uint32_t qfd_bo_alloc_flags(const qfd_bo_t *bo);
+int qfd_bo_is_external(const qfd_bo_t *bo);
 
 int qfd_bo_cache(qfd_bo_t *bo, uint32_t offset_bytes, uint32_t size_bytes,
                  uint32_t operation);

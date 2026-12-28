@@ -410,6 +410,8 @@ int main(void)
       CHECK(qfd_bo_gpuaddr(ext_bo) == 0x3000u);
       CHECK(qfd_bo_size(ext_bo) == ext_size);
       CHECK(qfd_bo_flags(ext_bo) == 0x1600u);
+      CHECK(qfd_bo_is_external(ext_bo) == 1);
+      CHECK(qfd_bo_is_external(NULL) == 0);
       CHECK(qfd_device_close(device) == -EBUSY);
 
       CHECK(qfd_device_send_swap_buffer_msg(device, 1) == 0);
