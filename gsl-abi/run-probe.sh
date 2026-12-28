@@ -4,7 +4,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-SSH_SCRIPT="${AUDI_SSH:-$ROOT/../../audi_ssh.sh}"
+SSH_SCRIPT="${AUDI_SSH:-}"
 BINARY="$ROOT/build/gsl-abi/qnx_gsl_probe"
 REMOTE_BINARY=/tmp/qnx_gsl_probe
 OUT_ROOT="$ROOT/build/gsl-abi/runs"
@@ -31,7 +31,10 @@ while [ $# -gt 0 ]; do
    esac
 done
 
-[ -x "$SSH_SCRIPT" ] || { echo "missing SSH helper: $SSH_SCRIPT" >&2; exit 1; }
+[ -n "$SSH_SCRIPT" ] && [ -x "$SSH_SCRIPT" ] || {
+   echo "missing SSH helper: set AUDI_SSH=/path/to/ssh-wrapper (must support '<helper> exec <cmd>')" >&2
+   exit 1
+}
 if [ "$build" -eq 1 ]; then
    make -C "$ROOT" gsl-abi
 fi

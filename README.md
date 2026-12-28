@@ -85,3 +85,7 @@ Prepend the chosen driver directory to `LD_LIBRARY_PATH` ahead of stock `/mnt/ap
 - **Android `V@127.0` Shim:**
   - Place the 4 unmodified Android `.so` payloads in the same directory as `libGLESv2.so.1` + `libEGL.so.1` (auto-discovered via `dladdr()`), or point `QFD_ADRENO_DIR=/path/to/payloads`.
   - See [adreno-v127-shim/README.md](adreno-v127-shim/README.md) for tuning flags (`QFD_GSL_ASYNC_SUBMIT`, `QFD_BINS_PER_SUBMIT`, `QFD_FORCE_GLES2`, etc.).
+
+## License
+
+First-party code and Mesa patches/overlays are licensed under the [MIT License](LICENSE). The dEQP QNX target (`deqp/targets/qnx-mib2q/`) and CTS patch follow Khronos VK-GL-CTS's Apache-2.0 license; fetched upstream sources and optional Android driver blobs retain their respective licenses.

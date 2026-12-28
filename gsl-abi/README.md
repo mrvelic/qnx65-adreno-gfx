@@ -31,9 +31,8 @@ only layouts and prototypes supported by local binary evidence.
 - The simple `gsl_command_issueib` input contract is not declared. The GLES
   driver uses the better-confirmed `gsl_command_issueib_sync` path.
 
-The clean-room GSL transport and kernel disassembly notes live in
-[`docs/stock-re-src/libgsl_user.c`](../docs/stock-re-src/libgsl_user.c) and
-[`docs/stock-re-src/gsl_kernel_key_paths.c`](../docs/stock-re-src/gsl_kernel_key_paths.c).
+The clean-room GSL transport and QNX swapchain architecture notes live in
+[`docs/stock-swapchain-and-qnx-re.md`](../docs/stock-swapchain-and-qnx-re.md).
 Build and run the non-submitting loader/open/getinfo probe:
 
 ```sh

@@ -10,7 +10,7 @@ Comprehensive record of engineering work, live hardware measurements, bug fixes,
 
 ### Why `ra_sigprof` Was Built (`17c21abda`)
 - QNX 6.5's `DCMD_PROC_TIDSTATUS` returns a stale `thp->reg.ip` (last kernel entry / `#UND` lazy-VFP trap or syscall) for `STATE_RUNNING` SMP threads, heavily biasing `ra_prof` toward first-VFP instructions.
-- Built [ra_sigprof.c](../../tools/qnx-profiler/ra_sigprof.c) (`LD_PRELOAD` `libra_sigprof.so`), which signals only `STATE_RUNNING`/`STATE_READY` threads with `SIGPROF`, records true live `ucontext_t` PC + caller `LR` in `ra_prof_report.py` format, and keeps `SIGPROF` unblocked across `pthread_sigmask`.
+- Built `ra_sigprof.c` (`LD_PRELOAD` `libra_sigprof.so`), which signals only `STATE_RUNNING`/`STATE_READY` threads with `SIGPROF`, records true live `ucontext_t` PC + caller `LR` in `ra_prof_report.py` format, and keeps `SIGPROF` unblocked across `pthread_sigmask`.
 
 ### Targeted Hotspots Eliminated (All Verified in QEMU + Live on `flo-wifi`)
 1. **Small-op lazy-VFP elimination (`b3f5fb13b`, `3c55dbc0f`, `20010c7da`):**
@@ -74,9 +74,9 @@ All 11 native/source-port + PPSSPP cores were tested live on `flo-wifi` with liv
 - **Display vsync bottleneck:** `flo_dsi_mirror` / `libhaldisplay_asic_AF.so` ticks `screen_wait_vsync()` on `dpy-4` every **~18–19 ms** cold (~52 Hz) and **~20–24 ms** thermally throttled (~40–42 Hz), starving 60 Hz QSA audio whenever `video_vsync = "true"`. Uncapped `novsync` causes **~31 ms** `screen_post_window` stalls and drags `flo_dsi_mirror` down to **26.7 Hz**.
 
 ### Standalone Tooling Delivered (`838d19456`, `8501599c3`)
-- Built and deployed [qnx_swap_bench.c](../../tools/qnx-swap-bench/qnx_swap_bench.c) (`/mnt/app/root/retroarch/qnx_swap_bench`, 32 KB stripped) and turnkey launcher [run-swap-bench.sh](../../tools/qnx-swap-bench/run-swap-bench.sh) (`/mnt/app/root/retroarch/run-swap-bench.sh`).
+- Built and deployed [qnx_swap_bench.c](../benchmarks/swap-bench/qnx_swap_bench.c) (`/mnt/app/root/retroarch/qnx_swap_bench`, 32 KB stripped) and turnkey launcher [run-swap-bench.sh](../benchmarks/swap-bench/run-swap-bench.sh) (`/mnt/app/root/retroarch/run-swap-bench.sh`).
 - Features dual sweeping bars (frame-step + constant 512 px/s reference), 64 px grid, 4-corner parity flashers, built-in 5×7 GLES2 HUD, 8 swapchain modes (`novsync`, `screen-vsync`, `egl-vsync`, `adaptive`, `paced-60`, `low-30`, `low-30-vsync`, `low-20`, `sweep`), sub-µs QNX `ClockCycles()` percentiles, optional CSV output, and structured `/dev/shmem/flo_fps` correlation.
-- Self-contained handover written for the `flo_dsi_mirror` owner at [FLO_MIRROR_HANDOVER.md](../../tools/qnx-swap-bench/FLO_MIRROR_HANDOVER.md).
+- Self-contained handover written for the `flo_dsi_mirror` owner at [FLO_MIRROR_HANDOVER.md](../benchmarks/swap-bench/FLO_MIRROR_HANDOVER.md).
 
 ### Post-Fix Verification (`mhi2q-nexus7` commit `2d0ac1c` — 60 Hz `libflo_vsync_shim.so` + Zero-Copy `flo_dsi_mirror`)
 After flashing the `flo_dsi_mirror` / `libflo_vsync_shim.so` fix (`screen-vsync` 59.87 FPS, `adaptive` 59.94 FPS, `novsync` 60.0 FPS 100% mirror capture), re-verified real RetroArch cores with default **`video_vsync = "true"`** on `flo-wifi`:

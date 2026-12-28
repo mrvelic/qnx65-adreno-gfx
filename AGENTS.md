@@ -8,7 +8,7 @@ description: Workspace rules and QNX 6.5 / Adreno 320 engineering invariants for
 - **Never `git push`** unless explicitly instructed; keep work in clean, logical local commits.
 - Never hardcode machine-local backup paths in repo scripts or docs; pass external Android `V@127.0` blob directories via `QFD_ANDROID_V127_DIR`.
 - Document only clean-room technical findings, binary disassembly/symbol observations, and live hardware measurements.
-- Keep `neon-mem/qnx_neon_mem.S` byte-identical with `../audi-mib2q-retroarch/tools/qnx-neon-mem/qnx_neon_mem.S` whenever NEON copy routines change.
+- Keep `neon-mem/qnx_neon_mem.S` self-contained and verify every change via `make neon-mem && make test` (Unicorn ARMv7-A NEON + Strongly-Ordered alignment suite).
 
 ## 2. Skills & Verification Workflow
 - Read `.agents/skills/qnx-freedreno-mesa/SKILL.md` before modifying Mesa patches or overlays.

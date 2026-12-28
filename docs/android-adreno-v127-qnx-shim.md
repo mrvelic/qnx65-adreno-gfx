@@ -2,7 +2,7 @@
 
 > **Target Hardware:** Audi MHI2Q Head Unit — Qualcomm APQ8064 / Snapdragon 602A (4× 1512 MHz Krait ARMv7, Adreno 320 GPU) running QNX Neutrino 6.5.0.  
 > **Driver Payload:** Android ARMv7 `OpenGL ES 3.0 V@127.0` (`libadreno_utils.so`, `libsc-a3xx.so`, `libGLESv2_adreno.so`, `libEGL_adreno.so`) from LineageOS 17.1 Nexus 7 2013 (`flo`, APQ8064 / Adreno 320).  
-> **Shim Implementation:** [tools/qnx-adreno-shim/](../../tools/qnx-adreno-shim/) (`libGLESv2.so.1` + `libEGL.so.1` drop-in replacement).  
+> **Shim Implementation:** [adreno-v127-shim/](../adreno-v127-shim/) (`libGLESv2.so.1` + `libEGL.so.1` drop-in replacement).  
 > **Companion Docs:** [a320-architecture-and-optimizations.md](./a320-architecture-and-optimizations.md) · [stock-swapchain-and-qnx-re.md](./stock-swapchain-and-qnx-re.md) · [a320-external-driver-re-and-optimization-opportunities.md](./a320-external-driver-re-and-optimization-opportunities.md)
 
 ---
@@ -11,7 +11,7 @@
 
 Both the Audi MHI2Q (QNX 6.5.0) and the Nexus 7 2013 `flo` (Android) run on the exact same **Qualcomm APQ8064 ARMv7-A softfp** CPU + **Adreno 320 (Oxili)** GPU hardware. While the stock MHI2Q QNX driver (`V@6.0` / GLES 2.0) is from 2013 and Mesa Freedreno `fd3` has limited A3xx optimization focus, Android's `V@127.0` driver ships a mature, Qualcomm-tuned GLES 3.0 runtime and `libsc-a3xx.so` shader compiler.
 
-Rather than rewriting the GLES 3.0 driver, [tools/qnx-adreno-shim/](../../tools/qnx-adreno-shim/) provides a drop-in QNX `libGLESv2.so.1` + `libEGL.so.1` pair that loads the 4 unmodified Android ELF `.so` files in-process on QNX 6.5.0 and bridges every OS, GPU, and display boundary natively:
+Rather than rewriting the GLES 3.0 driver, [adreno-v127-shim/](../adreno-v127-shim/) provides a drop-in QNX `libGLESv2.so.1` + `libEGL.so.1` pair that loads the 4 unmodified Android ELF `.so` files in-process on QNX 6.5.0 and bridges every OS, GPU, and display boundary natively:
 
 ```mermaid
 flowchart TD
@@ -56,11 +56,11 @@ QNX's native dynamic linker cannot directly `dlopen()` Android Bionic ELF binari
 | `pthread_mutex_t` | **4 bytes** (`0x0`, `0x4000`, `0x8000` static init) | **8 bytes** (`sync_t`) | Heap-allocated QNX `pthread_mutex_t*` stored in the 4-byte Bionic slot; lock-free volatile read on initialized fast-path (`v >= 0x10000`). |
 | `pthread_once_t` | **4 bytes** (`2` = done) | **12 bytes** | Dedicated 4-byte wrapper with volatile read fast-path + mutex slow-path. |
 | `pthread_create` | Android `pthread_attr_t` layout | QNX `pthread_attr_t` layout | Passes `NULL` attr and blocks all signals (`SIG_SETMASK`, especially QNX `SIGRTMIN=41`) around thread spawn. |
-| `setjmp` / `longjmp` | Android `jmp_buf` (256 bytes, `r4-r11,sp,lr,d8-d15`) | Incompatible QNX `jmp_buf` | Custom ARMv7 assembly [arm_setjmp.S](../../tools/qnx-adreno-shim/arm_setjmp.S) preserving `r4-r11,sp,lr,d8-d15` (used by `libsc-a3xx.so` error recovery). |
+| `setjmp` / `longjmp` | Android `jmp_buf` (256 bytes, `r4-r11,sp,lr,d8-d15`) | Incompatible QNX `jmp_buf` | Custom ARMv7 assembly [arm_setjmp.S](../adreno-v127-shim/arm_setjmp.S) preserving `r4-r11,sp,lr,d8-d15` (used by `libsc-a3xx.so` error recovery). |
 | `stat` / `fstat` | 104-byte `bionic_stat32` | QNX `struct stat` | Explicit field-by-field translation (`shim_stat` / `shim_fstat`). |
 | `uname` | 65-byte fields | 257-byte fields | Explicit translation (`shim_uname`) preventing stack smash. |
 | `open()` `O_*` flags | Linux (`O_CREAT=0x40`, `O_TRUNC=0x200`, `O_APPEND=0x400`) | QNX (`O_CREAT=0x100`, `O_TRUNC=0x400`, `O_APPEND=0x008`) | Bit-level flag translator in `shim_open()`. |
-| `memcpy` / `memset` | Bionic NEON `memcpy`/`memset` | Scalar `libc.so.3` (`BuildID cc5d5af4...`) | Links Unicorn-verified [qnx_neon_mem.S](../../tools/qnx-neon-mem/qnx_neon_mem.S) as internal `qnx_neon_memcpy`/`qnx_neon_memset` (`PROT_NOCACHE` safe, preserves `q4-q7`) for all Android `memcpy`, `memset`, `__memcpy_chk`, `__memset_chk`, `__aeabi_memcpy`, `__aeabi_memset`, `os_memcpy`, `os_memset`, and `gsl_memory_*`. |
+| `memcpy` / `memset` | Bionic NEON `memcpy`/`memset` | Scalar `libc.so.3` (`BuildID cc5d5af4...`) | Links Unicorn-verified [qnx_neon_mem.S](../neon-mem/qnx_neon_mem.S) as internal `qnx_neon_memcpy`/`qnx_neon_memset` (`PROT_NOCACHE` safe, preserves `q4-q7`) for all Android `memcpy`, `memset`, `__memcpy_chk`, `__memset_chk`, `__aeabi_memcpy`, `__aeabi_memset`, `os_memcpy`, `os_memset`, and `gsl_memory_*`. |
 | `__aeabi_memset` | `(void *dst, size_t n, int c)` | Standard `(dst, c, n)` | Swaps `n` and `c` before invoking `qnx_neon_memset`. |
 
 ### 2.3 GSL ABI Translator (`gsl_shim.c`)

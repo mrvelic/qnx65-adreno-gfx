@@ -2,7 +2,7 @@
 
 > **Target Hardware:** Audi MHI2Q Head Unit — Qualcomm APQ8064 (4× 1512 MHz Krait ARMv7, Adreno 320 GPU) running QNX Neutrino 6.5.0.  
 > **Pinned Mesa Base:** `479773c7e4264506f2d9ec4bf15c6bf677f0d67a` (Mesa 26.3.0-devel).  
-> **Companion RE Docs:** [stock-swapchain-and-qnx-re.md](./stock-swapchain-and-qnx-re.md) · [stock-re-src/README.md](./stock-re-src/README.md) · [tools/qnx-freedreno/README.md](../../tools/qnx-freedreno/README.md)
+> **Companion RE Docs:** [stock-swapchain-and-qnx-re.md](./stock-swapchain-and-qnx-re.md) · [mesa-freedreno/README.md](../mesa-freedreno/README.md)
 
 ---
 
@@ -134,7 +134,7 @@ sequenceDiagram
 
 ## 4. A320 Hardware Fast-Clear (`RB_RESOLVE_PASS`)
 
-Stock `OpenGLES20.so` (`0x84e8c` Mode 1 / `0x867dc`) avoids drawing full-screen clear quads by programming the Adreno 320 Render Backend (`RB`) directly in `RB_RESOLVE_PASS` mode. Our implementation in [fd3_fast_clear.c](../../tools/qnx-freedreno/mesa-overlay/gallium/a3xx/fd3_fast_clear.c) mirrors this hardware sequence:
+Stock `OpenGLES20.so` (`0x84e8c` Mode 1 / `0x867dc`) avoids drawing full-screen clear quads by programming the Adreno 320 Render Backend (`RB`) directly in `RB_RESOLVE_PASS` mode. Our implementation in [fd3_fast_clear.c](../mesa-freedreno/mesa-overlay/gallium/a3xx/fd3_fast_clear.c) mirrors this hardware sequence:
 
 ```mermaid
 flowchart LR
