@@ -166,11 +166,15 @@ emit_resolve_pass_setup(struct fd_batch *batch) assert_dt
                               .fs = ctx->solid_prog.fs,
                            }};
 
+   uint32_t msaa_s = MAX2(1u, pfb->samples);
+   float fs = (float)msaa_s;
+   enum a3xx_msaa_samples samples = fd_msaa_samples(pfb->samples);
+
    fd3_gmem_emit_set_prog(ctx, &emit, &ctx->solid_prog);
 
    OUT_PKT0(ring, REG_A3XX_RB_MSAA_CONTROL, 1);
-   OUT_RING(ring, A3XX_RB_MSAA_CONTROL_DISABLE |
-                     A3XX_RB_MSAA_CONTROL_SAMPLES(MSAA_ONE) |
+   OUT_RING(ring, COND(samples == MSAA_ONE, A3XX_RB_MSAA_CONTROL_DISABLE) |
+                     A3XX_RB_MSAA_CONTROL_SAMPLES(samples) |
                      A3XX_RB_MSAA_CONTROL_SAMPLE_MASK(0xffff));
 
    OUT_PKT0(ring, REG_A3XX_RB_DEPTH_CONTROL, 1);
@@ -208,10 +212,10 @@ emit_resolve_pass_setup(struct fd_batch *batch) assert_dt
    if (!skip_tile_wfi)
       fd_wfi(batch, ring);
    OUT_PKT0(ring, REG_A3XX_GRAS_CL_VPORT_XOFFSET, 6);
-   OUT_RING(ring, A3XX_GRAS_CL_VPORT_XOFFSET((float)pfb->width / 2.0f - 0.5f));
-   OUT_RING(ring, A3XX_GRAS_CL_VPORT_XSCALE((float)pfb->width / 2.0f));
-   OUT_RING(ring, A3XX_GRAS_CL_VPORT_YOFFSET((float)pfb->height / 2.0f - 0.5f));
-   OUT_RING(ring, A3XX_GRAS_CL_VPORT_YSCALE(-(float)pfb->height / 2.0f));
+   OUT_RING(ring, A3XX_GRAS_CL_VPORT_XOFFSET((float)pfb->width * 0.5f * fs - 0.5f));
+   OUT_RING(ring, A3XX_GRAS_CL_VPORT_XSCALE((float)pfb->width * 0.5f * fs));
+   OUT_RING(ring, A3XX_GRAS_CL_VPORT_YOFFSET((float)pfb->height * 0.5f * fs - 0.5f));
+   OUT_RING(ring, A3XX_GRAS_CL_VPORT_YSCALE(-(float)pfb->height * 0.5f * fs));
    OUT_RING(ring, A3XX_GRAS_CL_VPORT_ZOFFSET(0.0f));
    OUT_RING(ring, A3XX_GRAS_CL_VPORT_ZSCALE(1.0f));
 
@@ -229,8 +233,9 @@ emit_resolve_pass_setup(struct fd_batch *batch) assert_dt
 
    OUT_PKT0(ring, REG_A3XX_GRAS_SC_CONTROL, 1);
    OUT_RING(ring, A3XX_GRAS_SC_CONTROL_RENDER_MODE(RB_RESOLVE_PASS) |
-                     A3XX_GRAS_SC_CONTROL_MSAA_SAMPLES(MSAA_ONE) |
-                     A3XX_GRAS_SC_CONTROL_RASTER_MODE(1));
+                     A3XX_GRAS_SC_CONTROL_MSAA_SAMPLES(samples) |
+                     A3XX_GRAS_SC_CONTROL_RASTER_MODE(
+                        samples == MSAA_ONE ? 1 : 0));
 
    OUT_PKT0(ring, REG_A3XX_PC_PRIM_VTX_CNTL, 1);
    OUT_RING(ring,
@@ -242,8 +247,10 @@ emit_resolve_pass_setup(struct fd_batch *batch) assert_dt
    OUT_PKT0(ring, REG_A3XX_GRAS_SC_WINDOW_SCISSOR_TL, 2);
    OUT_RING(ring, A3XX_GRAS_SC_WINDOW_SCISSOR_TL_X(0) |
                      A3XX_GRAS_SC_WINDOW_SCISSOR_TL_Y(0));
-   OUT_RING(ring, A3XX_GRAS_SC_WINDOW_SCISSOR_BR_X(pfb->width - 1) |
-                     A3XX_GRAS_SC_WINDOW_SCISSOR_BR_Y(pfb->height - 1));
+   OUT_RING(ring, A3XX_GRAS_SC_WINDOW_SCISSOR_BR_X(
+                     MIN2(0x1fffu, pfb->width * msaa_s - 1u)) |
+                     A3XX_GRAS_SC_WINDOW_SCISSOR_BR_Y(
+                        MIN2(0x1fffu, pfb->height * msaa_s - 1u)));
 
    OUT_PKT0(ring, REG_A3XX_VFD_INDEX_MIN, 4);
    OUT_RING(ring, 0); /* VFD_INDEX_MIN */

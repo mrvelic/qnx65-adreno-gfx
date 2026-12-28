@@ -1,5 +1,5 @@
 diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
-index d3b7e315ae9..10fb13b26f7 100644
+index d3b7e315ae9..05d0a71b80a 100644
 --- a/src/freedreno/ir3/ir3_compiler_nir.c
 +++ b/src/freedreno/ir3/ir3_compiler_nir.c
 @@ -3940,6 +3940,7 @@ emit_tex(struct ir3_context *ctx, nir_tex_instr *tex)
@@ -29,21 +29,7 @@ index d3b7e315ae9..10fb13b26f7 100644
     if (opc == OPC_IMG_BINDLESS) {
        src1[nsrc1++] = ref_coord;
        src1[nsrc1++] = block_size;
-@@ -4105,6 +4109,13 @@ emit_tex(struct ir3_context *ctx, nir_tex_instr *tex)
- 
-       ir3_split_dest(b, dst, sam, 0, 4);
- 
-+   if (ctx->compiler->txf_ms_with_isaml &&
-+       tex->sampler_dim == GLSL_SAMPLER_DIM_MS) {
-+      unsigned ms = (ctx->samples >> (2 * tex->texture_index)) & 3;
-+      if (ms > 0)
-+         dst[0] = ir3_SHR_B(b, dst[0], 0, create_immed(b, ms), 0);
-+   }
-+
-       uint8_t tex_bits = ctx->sampler_swizzles[tex->texture_index] >> 12;
-       if (!type_float(type) && tex_bits != 3 /* 32bpp */ &&
-             tex_bits != 0 /* key unset */) {
-@@ -4245,6 +4256,13 @@ emit_tex_txs(struct ir3_context *ctx, nir_tex_instr *tex)
+@@ -4245,6 +4249,13 @@ emit_tex_txs(struct ir3_context *ctx, nir_tex_instr *tex)
  
     ir3_split_dest(b, dst, sam, 0, 4);
  
@@ -85,10 +71,20 @@ index 75d491b91c3..787ef23ac97 100644
  
     fd3_ctx->vs_pvt_mem =
 diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_draw.c b/src/gallium/drivers/freedreno/a3xx/fd3_draw.c
-index e90d0a34ca5..e37e45bc03d 100644
+index e90d0a34ca5..d869707c93a 100644
 --- a/src/gallium/drivers/freedreno/a3xx/fd3_draw.c
 +++ b/src/gallium/drivers/freedreno/a3xx/fd3_draw.c
-@@ -185,7 +185,7 @@ fd3_batch_may_use_hw_binning(struct fd_context *ctx, struct fd_batch *batch)
+@@ -162,6 +162,9 @@ fd3_batch_may_use_hw_binning(struct fd_context *ctx, struct fd_batch *batch)
+    if (!fd_binning_enabled)
+       return false;
+ 
++   if (batch->framebuffer.samples > 1)
++      return false;
++
+    static int skip_2bin = -1;
+    if (unlikely(skip_2bin < 0)) {
+       const char *env = getenv("QFD_SKIP_2BIN_PASS");
+@@ -185,7 +188,7 @@ fd3_batch_may_use_hw_binning(struct fd_context *ctx, struct fd_batch *batch)
        cpps[n_att++] =
           util_format_get_blocksize(pipe_surface_format(&pfb->zsbuf)) * samples;
        if (rsc->stencil && n_att < ARRAY_SIZE(cpps))
@@ -97,7 +93,7 @@ index e90d0a34ca5..e37e45bc03d 100644
     }
     if (n_att == 0)
        return false;
-@@ -237,6 +237,22 @@ fd3_draw_vbo(struct fd_context *ctx, const struct pipe_draw_info *info,
+@@ -237,6 +240,22 @@ fd3_draw_vbo(struct fd_context *ctx, const struct pipe_draw_info *info,
     if (fd3_needs_manual_clipping(ir3_get_shader(ctx->prog.vs), ctx->rasterizer))
        emit.key.key.ucp_enables = ctx->rasterizer->clip_plane_enable;
  
@@ -121,7 +117,7 @@ index e90d0a34ca5..e37e45bc03d 100644
  
     unsigned dirty = ctx->dirty;
 diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_emit.c b/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
-index 3e22b5fdd67..d0398af1ec7 100644
+index 3e22b5fdd67..74d1413d69f 100644
 --- a/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
 +++ b/src/gallium/drivers/freedreno/a3xx/fd3_emit.c
 @@ -437,12 +437,14 @@ fd3_emit_gmem_restore_tex(struct fd_ringbuffer *ring,
@@ -177,7 +173,69 @@ index 3e22b5fdd67..d0398af1ec7 100644
  void
  fd3_emit_vertex_bufs(struct fd_ringbuffer *ring, struct fd3_emit *emit)
  {
-@@ -735,19 +767,29 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+@@ -652,19 +684,57 @@ static ATTRIBUTE_NOINLINE void
+ fd3_emit_viewport(struct fd_context *ctx, struct fd_ringbuffer *ring)
+ {
+    struct pipe_viewport_state *vp = &ctx->viewport[0];
++   float s = (float)MAX2(1u, ctx->batch->framebuffer.samples);
+ 
+    if (!qfd_skip_draw_wfi())
+       fd_wfi(ctx->batch, ring);
+ 
+    OUT_PKT0(ring, REG_A3XX_GRAS_CL_VPORT_XOFFSET, 6);
+-   OUT_RING(ring, A3XX_GRAS_CL_VPORT_XOFFSET(vp->translate[0] - 0.5f));
+-   OUT_RING(ring, A3XX_GRAS_CL_VPORT_XSCALE(vp->scale[0]));
+-   OUT_RING(ring, A3XX_GRAS_CL_VPORT_YOFFSET(vp->translate[1] - 0.5f));
+-   OUT_RING(ring, A3XX_GRAS_CL_VPORT_YSCALE(vp->scale[1]));
++   OUT_RING(ring, A3XX_GRAS_CL_VPORT_XOFFSET(vp->translate[0] * s - 0.5f));
++   OUT_RING(ring, A3XX_GRAS_CL_VPORT_XSCALE(vp->scale[0] * s));
++   OUT_RING(ring, A3XX_GRAS_CL_VPORT_YOFFSET(vp->translate[1] * s - 0.5f));
++   OUT_RING(ring, A3XX_GRAS_CL_VPORT_YSCALE(vp->scale[1] * s));
+    OUT_RING(ring, A3XX_GRAS_CL_VPORT_ZOFFSET(vp->translate[2]));
+    OUT_RING(ring, A3XX_GRAS_CL_VPORT_ZSCALE(vp->scale[2]));
+ }
+ 
++static ATTRIBUTE_NOINLINE void
++fd3_emit_rasterizer_msaa(struct fd_context *ctx, struct fd_ringbuffer *ring,
++                         struct fd3_rasterizer_stateobj *rasterizer,
++                         uint32_t samples)
++{
++   const struct pipe_rasterizer_state *cso = &rasterizer->base;
++   float fs = (float)samples;
++   float psize_min, psize_max;
++   uint32_t su_mode;
++
++   if (cso->point_size_per_vertex) {
++      psize_min = util_get_min_point_size(cso) * fs;
++      psize_max = 4092.0f;
++   } else {
++      psize_min = CLAMP(cso->point_size * fs, 0.0f, 4092.0f);
++      psize_max = psize_min;
++   }
++
++   su_mode =
++      (rasterizer->gras_su_mode_control &
++       ~A3XX_GRAS_SU_MODE_CONTROL_LINEHALFWIDTH__MASK) |
++      A3XX_GRAS_SU_MODE_CONTROL_LINEHALFWIDTH(
++         CLAMP(cso->line_width * 0.5f * fs, 0.0f, 127.5f));
++
++   OUT_PKT0(ring, REG_A3XX_GRAS_SU_MODE_CONTROL, 1);
++   OUT_RING(ring, su_mode);
++
++   OUT_PKT0(ring, REG_A3XX_GRAS_SU_POINT_MINMAX, 2);
++   OUT_RING(ring, A3XX_GRAS_SU_POINT_MINMAX_MIN(CLAMP(psize_min, 0.0f, 4092.0f)) |
++                     A3XX_GRAS_SU_POINT_MINMAX_MAX(CLAMP(psize_max, 0.0f, 4092.0f)));
++   OUT_RING(ring, A3XX_GRAS_SU_POINT_SIZE(CLAMP(cso->point_size * fs, 0.0f, 4092.0f)));
++
++   OUT_PKT0(ring, REG_A3XX_GRAS_SU_POLY_OFFSET_SCALE, 2);
++   OUT_RING(ring, rasterizer->gras_su_poly_offset_scale);
++   OUT_RING(ring, rasterizer->gras_su_poly_offset_offset);
++}
++
+ static ATTRIBUTE_NOINLINE void
+ fd3_emit_z_clamp(struct fd_context *ctx, struct fd_ringbuffer *ring)
+ {
+@@ -735,19 +805,29 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
  
     emit_marker(ring, 5);
  
@@ -212,6 +270,102 @@ index 3e22b5fdd67..d0398af1ec7 100644
        val |= COND(fp->frag_face, A3XX_RB_RENDER_CONTROL_FACENESS);
        val |= COND(fp->fragcoord_compmask != 0,
                    A3XX_RB_RENDER_CONTROL_COORD_MASK(fp->fragcoord_compmask));
+@@ -797,20 +877,25 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+       OUT_RING(ring, val);
+    }
+ 
+-   if (dirty & FD_DIRTY_RASTERIZER) {
++   if (dirty & (FD_DIRTY_RASTERIZER | FD_DIRTY_FRAMEBUFFER)) {
+       struct fd3_rasterizer_stateobj *rasterizer =
+          fd3_rasterizer_stateobj(ctx->rasterizer);
++      uint32_t msaa_s = MAX2(1u, ctx->batch->framebuffer.samples);
+ 
+-      OUT_PKT0(ring, REG_A3XX_GRAS_SU_MODE_CONTROL, 1);
+-      OUT_RING(ring, rasterizer->gras_su_mode_control);
++      if (unlikely(msaa_s > 1)) {
++         fd3_emit_rasterizer_msaa(ctx, ring, rasterizer, msaa_s);
++      } else {
++         OUT_PKT0(ring, REG_A3XX_GRAS_SU_MODE_CONTROL, 1);
++         OUT_RING(ring, rasterizer->gras_su_mode_control);
+ 
+-      OUT_PKT0(ring, REG_A3XX_GRAS_SU_POINT_MINMAX, 2);
+-      OUT_RING(ring, rasterizer->gras_su_point_minmax);
+-      OUT_RING(ring, rasterizer->gras_su_point_size);
++         OUT_PKT0(ring, REG_A3XX_GRAS_SU_POINT_MINMAX, 2);
++         OUT_RING(ring, rasterizer->gras_su_point_minmax);
++         OUT_RING(ring, rasterizer->gras_su_point_size);
+ 
+-      OUT_PKT0(ring, REG_A3XX_GRAS_SU_POLY_OFFSET_SCALE, 2);
+-      OUT_RING(ring, rasterizer->gras_su_poly_offset_scale);
+-      OUT_RING(ring, rasterizer->gras_su_poly_offset_offset);
++         OUT_PKT0(ring, REG_A3XX_GRAS_SU_POLY_OFFSET_SCALE, 2);
++         OUT_RING(ring, rasterizer->gras_su_poly_offset_scale);
++         OUT_RING(ring, rasterizer->gras_su_poly_offset_offset);
++      }
+    }
+ 
+    if (dirty & (FD_DIRTY_RASTERIZER | FD_DIRTY_PROG)) {
+@@ -884,12 +969,15 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+       }
+    }
+ 
+-   if (dirty & (FD_DIRTY_SCISSOR | FD_DIRTY_RASTERIZER | FD_DIRTY_VIEWPORT)) {
++   if (dirty & (FD_DIRTY_SCISSOR | FD_DIRTY_RASTERIZER | FD_DIRTY_VIEWPORT |
++                FD_DIRTY_FRAMEBUFFER)) {
+       struct pipe_scissor_state *scissor = fd_context_get_scissor(ctx);
+       int minx = scissor->minx;
+       int miny = scissor->miny;
+       int maxx = scissor->maxx;
+       int maxy = scissor->maxy;
++      uint32_t msaa_s = MAX2(1u, ctx->batch->framebuffer.samples);
++      int sminx, sminy, smaxx, smaxy;
+ 
+       /* Unfortunately there is no separate depth clip disable, only an all
+        * or nothing deal. So when we disable clipping, we must handle the
+@@ -898,11 +986,30 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+       if (unlikely(!ctx->rasterizer->depth_clip_near))
+          fd3_emit_scissor_depth_clip(ctx, &minx, &miny, &maxx, &maxy);
+ 
++      if (unlikely(msaa_s > 1)) {
++         if (maxx < minx || maxy < miny) {
++            sminx = 1;
++            sminy = 1;
++            smaxx = 0;
++            smaxy = 0;
++         } else {
++            sminx = MIN2(0x1fff, minx * (int)msaa_s);
++            sminy = MIN2(0x1fff, miny * (int)msaa_s);
++            smaxx = MIN2(0x1fff, (maxx + 1) * (int)msaa_s - 1);
++            smaxy = MIN2(0x1fff, (maxy + 1) * (int)msaa_s - 1);
++         }
++      } else {
++         sminx = minx;
++         sminy = miny;
++         smaxx = maxx;
++         smaxy = maxy;
++      }
++
+       OUT_PKT0(ring, REG_A3XX_GRAS_SC_WINDOW_SCISSOR_TL, 2);
+-      OUT_RING(ring, A3XX_GRAS_SC_WINDOW_SCISSOR_TL_X(minx) |
+-                        A3XX_GRAS_SC_WINDOW_SCISSOR_TL_Y(miny));
+-      OUT_RING(ring, A3XX_GRAS_SC_WINDOW_SCISSOR_BR_X(maxx) |
+-                        A3XX_GRAS_SC_WINDOW_SCISSOR_BR_Y(maxy));
++      OUT_RING(ring, A3XX_GRAS_SC_WINDOW_SCISSOR_TL_X(sminx) |
++                        A3XX_GRAS_SC_WINDOW_SCISSOR_TL_Y(sminy));
++      OUT_RING(ring, A3XX_GRAS_SC_WINDOW_SCISSOR_BR_X(smaxx) |
++                        A3XX_GRAS_SC_WINDOW_SCISSOR_BR_Y(smaxy));
+ 
+       ctx->batch->max_scissor.minx = MIN2(ctx->batch->max_scissor.minx, minx);
+       ctx->batch->max_scissor.miny = MIN2(ctx->batch->max_scissor.miny, miny);
+@@ -910,7 +1017,7 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
+       ctx->batch->max_scissor.maxy = MAX2(ctx->batch->max_scissor.maxy, maxy);
+    }
+ 
+-   if (dirty & FD_DIRTY_VIEWPORT)
++   if (dirty & (FD_DIRTY_VIEWPORT | FD_DIRTY_FRAMEBUFFER))
+       fd3_emit_viewport(ctx, ring);
+ 
+    if (dirty &
 diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_emit.h b/src/gallium/drivers/freedreno/a3xx/fd3_emit.h
 index 90d2d9091de..47d07644942 100644
 --- a/src/gallium/drivers/freedreno/a3xx/fd3_emit.h
@@ -228,10 +382,20 @@ index 90d2d9091de..47d07644942 100644
  /* grouped together emit-state for prog/vertex/state emit: */
  struct fd3_emit {
 diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c b/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c
-index 92d785da14d..46063a921ba 100644
+index 92d785da14d..7b83fa924af 100644
 --- a/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c
 +++ b/src/gallium/drivers/freedreno/a3xx/fd3_gmem.c
-@@ -336,14 +336,20 @@ emit_gmem2mem_surf(struct fd_batch *batch,
+@@ -142,6 +142,9 @@ use_hw_binning(struct fd_batch *batch)
+     * So for now just disable binning if scissor optimization is
+     * used.
+     */
++   if (batch->framebuffer.samples > 1)
++      return false;
++
+    if (gmem->minx || gmem->miny)
+       return false;
+ 
+@@ -336,14 +339,24 @@ emit_gmem2mem_surf(struct fd_batch *batch,
  
     uint32_t offset =
        fd_resource_offset(rsc, psurf->level, psurf->first_layer);
@@ -239,9 +403,13 @@ index 92d785da14d..46063a921ba 100644
     uint32_t pitch = fd_resource_pitch(rsc, psurf->level);
 -   if (rsc->layout.tile_mode)
 +   if (rsc->b.b.nr_samples > 1) {
-+      mode = RB_COPY_DEPTH_STENCIL;
++      /* On A3xx, bit 6 of RB_COPY_CONTROL (mode=5 vs mode=1) enables
++       * hardware downsample-to-1x. Keep bit 6 clear (RB_COPY_RESOLVE=1) and
++       * full multi-sample pitch so all samples are preserved horizontally in
++       * linear system memory for TPL1 / glBlitFramebuffer / mem2gmem.
++       */
++      mode = RB_COPY_RESOLVE;
 +      msaa_resolve = fd_msaa_samples(rsc->b.b.nr_samples);
-+      pitch /= rsc->b.b.nr_samples;
 +   } else if (rsc->layout.tile_mode) {
        pitch *= 4;
 +   }
@@ -254,7 +422,7 @@ index 92d785da14d..46063a921ba 100644
                       A3XX_RB_COPY_CONTROL_MODE(mode) |
                       A3XX_RB_COPY_CONTROL_GMEM_BASE(base) |
                       COND(format == PIPE_FORMAT_Z32_FLOAT ||
-@@ -402,10 +408,12 @@ fd3_emit_tile_gmem2mem(struct fd_batch *batch,
+@@ -402,10 +415,12 @@ fd3_emit_tile_gmem2mem(struct fd_batch *batch,
  /* transfer from system memory to gmem */
  
  static void
@@ -269,7 +437,7 @@ index 92d785da14d..46063a921ba 100644
     struct pipe_surface zsbufs[2];
  
     assert(bufs > 0);
-@@ -432,7 +440,9 @@ emit_mem2gmem_surf(struct fd_batch *batch, const uint32_t bases[],
+@@ -432,7 +447,9 @@ emit_mem2gmem_surf(struct fd_batch *batch, const uint32_t bases[],
        OUT_PKT0(ring, REG_A3XX_RB_DEPTH_INFO, 2);
        OUT_RING(ring, A3XX_RB_DEPTH_INFO_DEPTH_BASE(bases[0]) |
                          A3XX_RB_DEPTH_INFO_DEPTH_FORMAT(DEPTHX_32));
@@ -280,7 +448,7 @@ index 92d785da14d..46063a921ba 100644
  
        if (psurf[0].format == PIPE_FORMAT_Z32_FLOAT) {
           OUT_PKT0(ring, REG_A3XX_RB_MRT_CONTROL(0), 1);
-@@ -453,8 +463,21 @@ emit_mem2gmem_surf(struct fd_batch *batch, const uint32_t bases[],
+@@ -453,8 +470,21 @@ emit_mem2gmem_surf(struct fd_batch *batch, const uint32_t bases[],
  
     fd3_emit_gmem_restore_tex(ring, psurf, bufs);
  
@@ -304,17 +472,66 @@ index 92d785da14d..46063a921ba 100644
  }
  
  static void
-@@ -571,7 +594,8 @@ fd3_emit_tile_mem2gmem(struct fd_batch *batch,
+@@ -533,27 +563,37 @@ fd3_emit_tile_mem2gmem(struct fd_batch *batch,
+    OUT_RING(ring,
+             A3XX_GRAS_CL_CLIP_CNTL_IJ_PERSP_CENTER); /* GRAS_CL_CLIP_CNTL */
+ 
++   uint32_t msaa_s = MAX2(1u, pfb->samples);
++   float fs = (float)msaa_s;
++
++   OUT_PKT0(ring, REG_A3XX_RB_WINDOW_OFFSET, 1);
++   OUT_RING(ring, A3XX_RB_WINDOW_OFFSET_X(0) | A3XX_RB_WINDOW_OFFSET_Y(0));
++
+    if (!skip_tile_wfi)
+       fd_wfi(batch, ring);
+    OUT_PKT0(ring, REG_A3XX_GRAS_CL_VPORT_XOFFSET, 6);
+-   OUT_RING(ring, A3XX_GRAS_CL_VPORT_XOFFSET((float)bin_w / 2.0f - 0.5f));
+-   OUT_RING(ring, A3XX_GRAS_CL_VPORT_XSCALE((float)bin_w / 2.0f));
+-   OUT_RING(ring, A3XX_GRAS_CL_VPORT_YOFFSET((float)bin_h / 2.0f - 0.5f));
+-   OUT_RING(ring, A3XX_GRAS_CL_VPORT_YSCALE(-(float)bin_h / 2.0f));
++   OUT_RING(ring, A3XX_GRAS_CL_VPORT_XOFFSET((float)bin_w * 0.5f * fs - 0.5f));
++   OUT_RING(ring, A3XX_GRAS_CL_VPORT_XSCALE((float)bin_w * 0.5f * fs));
++   OUT_RING(ring, A3XX_GRAS_CL_VPORT_YOFFSET((float)bin_h * 0.5f * fs - 0.5f));
++   OUT_RING(ring, A3XX_GRAS_CL_VPORT_YSCALE(-(float)bin_h * 0.5f * fs));
+    OUT_RING(ring, A3XX_GRAS_CL_VPORT_ZOFFSET(0.0f));
+    OUT_RING(ring, A3XX_GRAS_CL_VPORT_ZSCALE(1.0f));
+ 
+    OUT_PKT0(ring, REG_A3XX_GRAS_SC_WINDOW_SCISSOR_TL, 2);
+    OUT_RING(ring, A3XX_GRAS_SC_WINDOW_SCISSOR_TL_X(0) |
+                      A3XX_GRAS_SC_WINDOW_SCISSOR_TL_Y(0));
+-   OUT_RING(ring, A3XX_GRAS_SC_WINDOW_SCISSOR_BR_X(bin_w - 1) |
+-                     A3XX_GRAS_SC_WINDOW_SCISSOR_BR_Y(bin_h - 1));
++   OUT_RING(ring, A3XX_GRAS_SC_WINDOW_SCISSOR_BR_X(
++                     MIN2(0x1fffu, bin_w * msaa_s - 1u)) |
++                     A3XX_GRAS_SC_WINDOW_SCISSOR_BR_Y(
++                        MIN2(0x1fffu, bin_h * msaa_s - 1u)));
+ 
+    OUT_PKT0(ring, REG_A3XX_GRAS_SC_SCREEN_SCISSOR_TL, 2);
+    OUT_RING(ring, A3XX_GRAS_SC_SCREEN_SCISSOR_TL_X(0) |
+                      A3XX_GRAS_SC_SCREEN_SCISSOR_TL_Y(0));
+-   OUT_RING(ring, A3XX_GRAS_SC_SCREEN_SCISSOR_BR_X(bin_w - 1) |
+-                     A3XX_GRAS_SC_SCREEN_SCISSOR_BR_Y(bin_h - 1));
++   OUT_RING(ring, A3XX_GRAS_SC_SCREEN_SCISSOR_BR_X(
++                     MIN2(0x1fffu, bin_w * msaa_s - 1u)) |
++                     A3XX_GRAS_SC_SCREEN_SCISSOR_BR_Y(
++                        MIN2(0x1fffu, bin_h * msaa_s - 1u)));
+ 
+    OUT_PKT0(ring, REG_A3XX_RB_STENCIL_CONTROL, 1);
+    OUT_RING(ring, 0x2 | A3XX_RB_STENCIL_CONTROL_FUNC(FUNC_ALWAYS) |
+@@ -571,8 +611,10 @@ fd3_emit_tile_mem2gmem(struct fd_batch *batch,
  
     OUT_PKT0(ring, REG_A3XX_GRAS_SC_CONTROL, 1);
     OUT_RING(ring, A3XX_GRAS_SC_CONTROL_RENDER_MODE(RB_RENDERING_PASS) |
 -                     A3XX_GRAS_SC_CONTROL_MSAA_SAMPLES(MSAA_ONE) |
+-                     A3XX_GRAS_SC_CONTROL_RASTER_MODE(1));
 +                     A3XX_GRAS_SC_CONTROL_MSAA_SAMPLES(
 +                        fd_msaa_samples(pfb->samples)) |
-                      A3XX_GRAS_SC_CONTROL_RASTER_MODE(1));
++                     A3XX_GRAS_SC_CONTROL_RASTER_MODE(
++                        pfb->samples > 1 ? 0 : 1));
  
     OUT_PKT0(ring, REG_A3XX_PC_PRIM_VTX_CNTL, 1);
-@@ -596,36 +620,77 @@ fd3_emit_tile_mem2gmem(struct fd_batch *batch,
+    OUT_RING(ring,
+@@ -596,36 +638,77 @@ fd3_emit_tile_mem2gmem(struct fd_batch *batch,
     bin_h = gmem->bin_h;
  
     if (fd_gmem_needs_restore(batch, tile, FD_BUFFER_COLOR)) {
@@ -408,10 +625,70 @@ index 92d785da14d..46063a921ba 100644
     OUT_PKT0(ring, REG_A3XX_RB_MODE_CONTROL, 1);
     OUT_RING(ring, A3XX_RB_MODE_CONTROL_RENDER_MODE(RB_RENDERING_PASS) |
                       A3XX_RB_MODE_CONTROL_MARB_CACHE_SPLIT_MODE |
-@@ -1006,6 +1071,12 @@ fd3_emit_tile_renderprep(struct fd_batch *batch,
-                      A3XX_GRAS_SC_SCREEN_SCISSOR_TL_Y(y1));
-    OUT_RING(ring, A3XX_GRAS_SC_SCREEN_SCISSOR_BR_X(x2) |
-                      A3XX_GRAS_SC_SCREEN_SCISSOR_BR_Y(y2));
+@@ -887,9 +970,18 @@ fd3_emit_tile_init(struct fd_batch *batch) assert_dt
+    update_vsc_pipe(batch);
+ 
+    fd_wfi(batch, ring);
+-   OUT_PKT0(ring, REG_A3XX_RB_FRAME_BUFFER_DIMENSION, 1);
+-   OUT_RING(ring, A3XX_RB_FRAME_BUFFER_DIMENSION_WIDTH(pfb->width) |
+-                     A3XX_RB_FRAME_BUFFER_DIMENSION_HEIGHT(pfb->height));
++   {
++      uint32_t fbw = pfb->width;
++      uint32_t fbh = pfb->height;
++      if (pfb->samples > 1) {
++         fbw <<= 1;
++         if (pfb->samples >= 4)
++            fbh <<= 1;
++      }
++      OUT_PKT0(ring, REG_A3XX_RB_FRAME_BUFFER_DIMENSION, 1);
++      OUT_RING(ring, A3XX_RB_FRAME_BUFFER_DIMENSION_WIDTH(fbw) |
++                        A3XX_RB_FRAME_BUFFER_DIMENSION_HEIGHT(fbh));
++   }
+ 
+    if (use_hw_binning(batch)) {
+       /* emit hw binning pass: */
+@@ -988,24 +1080,42 @@ fd3_emit_tile_renderprep(struct fd_batch *batch,
+       OUT_RING(ring, 0x00000000);
+    }
+ 
++   uint32_t msaa_s = MAX2(1u, pfb->samples);
++   uint32_t sx1 = MIN2(0x1fffu, x1 * msaa_s);
++   uint32_t sy1 = MIN2(0x1fffu, y1 * msaa_s);
++   uint32_t sx2 = MIN2(0x1fffu, (x2 + 1u) * msaa_s - 1u);
++   uint32_t sy2 = MIN2(0x1fffu, (y2 + 1u) * msaa_s - 1u);
++   uint32_t wx = tile->xoff;
++   uint32_t wy = tile->yoff;
++   if (msaa_s > 1) {
++      wx <<= 1;
++      if (msaa_s >= 4)
++         wy <<= 1;
++   }
++
+    OUT_PKT3(ring, CP_SET_BIN, 3);
+    OUT_RING(ring, 0x00000000);
+-   OUT_RING(ring, CP_SET_BIN_1_X1(x1) | CP_SET_BIN_1_Y1(y1));
+-   OUT_RING(ring, CP_SET_BIN_2_X2(x2) | CP_SET_BIN_2_Y2(y2));
++   OUT_RING(ring, CP_SET_BIN_1_X1(sx1) | CP_SET_BIN_1_Y1(sy1));
++   OUT_RING(ring, CP_SET_BIN_2_X2(sx2) | CP_SET_BIN_2_Y2(sy2));
+ 
+    emit_mrt(ring, pfb->nr_cbufs, pfb->cbufs, gmem->cbuf_base, gmem->bin_w,
+             true);
+ 
+    /* setup scissor/offset for current tile: */
+    OUT_PKT0(ring, REG_A3XX_RB_WINDOW_OFFSET, 1);
+-   OUT_RING(ring, A3XX_RB_WINDOW_OFFSET_X(tile->xoff) |
+-                     A3XX_RB_WINDOW_OFFSET_Y(tile->yoff));
++   OUT_RING(ring, A3XX_RB_WINDOW_OFFSET_X(wx) | A3XX_RB_WINDOW_OFFSET_Y(wy));
+ 
+    OUT_PKT0(ring, REG_A3XX_GRAS_SC_SCREEN_SCISSOR_TL, 2);
+-   OUT_RING(ring, A3XX_GRAS_SC_SCREEN_SCISSOR_TL_X(x1) |
+-                     A3XX_GRAS_SC_SCREEN_SCISSOR_TL_Y(y1));
+-   OUT_RING(ring, A3XX_GRAS_SC_SCREEN_SCISSOR_BR_X(x2) |
+-                     A3XX_GRAS_SC_SCREEN_SCISSOR_BR_Y(y2));
++   OUT_RING(ring, A3XX_GRAS_SC_SCREEN_SCISSOR_TL_X(sx1) |
++                     A3XX_GRAS_SC_SCREEN_SCISSOR_TL_Y(sy1));
++   OUT_RING(ring, A3XX_GRAS_SC_SCREEN_SCISSOR_BR_X(sx2) |
++                     A3XX_GRAS_SC_SCREEN_SCISSOR_BR_Y(sy2));
 +
 +   OUT_PKT0(ring, REG_A3XX_GRAS_SC_CONTROL, 1);
 +   OUT_RING(ring, A3XX_GRAS_SC_CONTROL_RENDER_MODE(RB_RENDERING_PASS) |
@@ -422,9 +699,18 @@ index 92d785da14d..46063a921ba 100644
  
  void
 diff --git a/src/gallium/drivers/freedreno/a3xx/fd3_resource.c b/src/gallium/drivers/freedreno/a3xx/fd3_resource.c
-index 3ae6c655e6f..f540e078602 100644
+index 3ae6c655e6f..0298a1f7821 100644
 --- a/src/gallium/drivers/freedreno/a3xx/fd3_resource.c
 +++ b/src/gallium/drivers/freedreno/a3xx/fd3_resource.c
+@@ -64,7 +64,7 @@ setup_slices(struct fd_resource *rsc, uint32_t alignment,
+    /* 32 pixel alignment */
+    fdl_set_pitchalign(&rsc->layout, fdl_cpp_shift(&rsc->layout) + 5);
+ 
+-   if (uche_pad && !rsc->b.is_shared &&
++   if (uche_pad && !rsc->b.is_shared && prsc->nr_samples <= 1 &&
+        !(prsc->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT |
+                        PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_LINEAR)) &&
+        prsc->target == PIPE_TEXTURE_2D &&
 @@ -165,6 +165,9 @@ ok_format(enum pipe_format pfmt)
  unsigned
  fd3_tile_mode(const struct pipe_resource *tmpl)
