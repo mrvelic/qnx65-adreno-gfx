@@ -1,8 +1,8 @@
 ---
-description: Workspace rules and QNX 6.5 / Adreno 320 engineering invariants for qnx-adreno-gfx.
+description: Workspace rules and QNX 6.5 / Adreno 320 engineering invariants for qnx65-adreno-gfx.
 ---
 
-# `qnx-adreno-gfx` Workspace Rules
+# `qnx65-adreno-gfx` Workspace Rules
 
 ## 1. Git & Clean-Room Hygiene
 - **Never `git push`** unless explicitly instructed; keep work in clean, logical local commits.

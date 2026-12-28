@@ -1,4 +1,4 @@
-# `qnx-adreno-gfx` — QNX 6.5 ARMv7 / Adreno 320 Userspace Graphics Stack
+# `qnx65-adreno-gfx` — QNX 6.5 ARMv7 / Adreno 320 Userspace Graphics Stack
 
 Standalone, application-agnostic OpenGL ES 3.0 / EGL 1.4 userspace graphics drivers, GSL ABI layer, conformance harness, and swapchain benchmarks for **Qualcomm APQ8064 / Adreno 320 on QNX Neutrino 6.5.0 ARMv7** (Audi MHI2Q / Snapdragon 602A).
 

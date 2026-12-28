@@ -1,4 +1,4 @@
-# Unified build, test, and packaging entry point for qnx-adreno-gfx
+# Unified build, test, and packaging entry point for qnx65-adreno-gfx
 # (QNX 6.5 ARMv7 / Adreno 320 userspace graphics drivers).
 #
 # First-party C/ASM components (gsl-abi, neon-mem, mesa-freedreno probes/demos,
@@ -84,7 +84,7 @@ else
 endif
 
 help:
-	@echo "qnx-adreno-gfx build targets:"
+	@echo "qnx65-adreno-gfx build targets:"
 	@echo "  make [all]           Build Mesa + all first-party QNX components (+ adreno-shim if blobs present)"
 	@echo "  make mesa            Build Mesa Freedreno A3xx (libEGL.so.1, libGLESv2.so.1, probes)"
 	@echo "  make toolchain-image Build $(QNX_DOCKER_IMAGE) from QNX_TOOLCHAIN_DIR if missing"
@@ -100,7 +100,7 @@ help:
 	@echo "  make deqp            Opt-in: cross-build pinned zlib/libpng + dEQP-GLES2/3 & package tarball"
 	@echo "  make test            Run CTest host suites (mock-GSL, tile4x4, ASan/UBSan shim, ABI, Unicorn) + Mesa ELF checks"
 	@echo "  make test-qemu       Run MHI2Q QEMU boot IFS validation (mesa-freedreno/run-qemu.sh)"
-	@echo "  make package         Create dist/qnx-adreno-gfx-mesa-<rev>.tar.gz consumer tarball"
+	@echo "  make package         Create dist/qnx65-adreno-gfx-mesa-<rev>.tar.gz consumer tarball"
 	@echo "  make clean           Remove CMake/first-party build artifacts (preserves Mesa/dEQP builds & fetched deps)"
 	@echo "  make distclean       Remove all build outputs and dist/ (preserves downloaded sources & blobs)"
 	@echo ""
@@ -215,10 +215,10 @@ package: $(QFD_MESA_ARTIFACTS)/libEGL.so.1
 	@mesa_dist="$(QFD_MESA_ARTIFACTS)"; \
 	mesa_inc="$(QFD_MESA_SRC)/include"; \
 	rev="$$(git -C "$(ROOT)" rev-parse --short HEAD 2>/dev/null || echo unknown)"; \
-	out_tar="$(ROOT)/dist/qnx-adreno-gfx-mesa-$${rev}.tar.gz"; \
+	out_tar="$(ROOT)/dist/qnx65-adreno-gfx-mesa-$${rev}.tar.gz"; \
 	stage="$$(mktemp -d)"; \
 	trap 'rm -rf "'"$$stage"'"' EXIT; \
-	pkg="$$stage/qnx-adreno-gfx-mesa-$${rev}"; \
+	pkg="$$stage/qnx65-adreno-gfx-mesa-$${rev}"; \
 	mkdir -p "$$pkg/lib" "$$pkg/symbols" "$$pkg/bin"; \
 	cp "$$mesa_dist/libEGL.so.1" "$$mesa_dist/libGLESv2.so.1" "$$pkg/lib/"; \
 	ln -sf libEGL.so.1 "$$pkg/lib/libEGL.so"; \
@@ -232,7 +232,7 @@ package: $(QFD_MESA_ARTIFACTS)/libEGL.so.1
 		done; \
 	fi; \
 	cp "$$mesa_dist/MESA_COMMIT" "$$mesa_dist/SHA256SUMS" "$$pkg/"; \
-	tar -C "$$stage" -czf "$$out_tar" "qnx-adreno-gfx-mesa-$${rev}"; \
+	tar -C "$$stage" -czf "$$out_tar" "qnx65-adreno-gfx-mesa-$${rev}"; \
 	echo ">> packaged $$out_tar ($$(du -h "$$out_tar" | awk '{print $$1}'))"
 
 clean:

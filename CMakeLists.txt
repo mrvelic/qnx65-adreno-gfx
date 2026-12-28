@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(qnx-adreno-gfx LANGUAGES C ASM)
+project(qnx65-adreno-gfx LANGUAGES C ASM)
 
 option(QFD_BUILD_HOST_TESTS "Build native Linux host regression tests (CTest)" OFF)
 

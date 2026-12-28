@@ -40,7 +40,7 @@ description: >-
   1. `dEQP-GLES2` / `dEQP-GLES3` (invoke `deqp-gles2` directly with `/ramdisk/mesa_new` containing unversioned `libEGL.so`/`libGLESv2.so` symlinks *before* stock libs; pass `--deqp-surface-type=pbuffer --deqp-surface-width=256 --deqp-surface-height=256 --deqp-gl-config-name=rgba8888d24s8`; use `dEQP-GLES2.functional.fragment_ops.depth.*`, not `functional.depth.*` which matches 0 tests).
   2. `qnx-freedreno-gles2-bench` (0 GL errors) and `qfd_egl_selftest` (3-buffer swap + FBO/depth blit + TLS isolation).
   3. `qnx_swap_bench` (`--mode sweep` / `--mode stress`) and target GLES applications with hardware-scanout screenshots.
-- **Package for downstream consumers:** Run `make package` to generate `dist/qnx-adreno-gfx-mesa-<rev>.tar.gz` (stripped `lib/`, unstripped `.debug` `symbols/`, `bin/qnx-freedreno-gles2-bench`, `include/{EGL,GLES2,GLES3,KHR}`, `MESA_COMMIT`, `SHA256SUMS`), and remove temporary `/fs/sda0/mesa_new` & `/ramdisk/mesa_new` staging dirs when done.
+- **Package for downstream consumers:** Run `make package` to generate `dist/qnx65-adreno-gfx-mesa-<rev>.tar.gz` (stripped `lib/`, unstripped `.debug` `symbols/`, `bin/qnx-freedreno-gles2-bench`, `include/{EGL,GLES2,GLES3,KHR}`, `MESA_COMMIT`, `SHA256SUMS`), and remove temporary `/fs/sda0/mesa_new` & `/ramdisk/mesa_new` staging dirs when done.
 
 ## 3. Key Runtime A/B Env Toggles (`libGLESv2.so.1`)
 | Env Var | Default | Purpose |
