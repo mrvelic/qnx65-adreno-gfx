@@ -1,5 +1,5 @@
 ARG BASE_IMAGE=qnx65-armv7-toolchain:latest
-FROM ${BASE_IMAGE}
+FROM --platform=linux/amd64 ${BASE_IMAGE}
 
 USER root
 RUN apt-get update && \

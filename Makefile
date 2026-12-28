@@ -130,6 +130,7 @@ mesa-image: toolchain-image
 	@if ! docker image inspect "$(QFD_MESA_BUILDER_IMAGE)" >/dev/null 2>&1; then \
 		echo ">> building Docker image $(QFD_MESA_BUILDER_IMAGE)..."; \
 		docker build \
+			--platform=linux/amd64 \
 			--build-arg BASE_IMAGE="$(QNX_DOCKER_IMAGE)" \
 			-t "$(QFD_MESA_BUILDER_IMAGE)" \
 			-f "$(ROOT)/mesa-freedreno/mesa-builder.Dockerfile" \
