@@ -14,19 +14,19 @@ For full architecture details, Ghidra/REA-verified ABI invariants, dEQP validati
 | `qnx_eglsub_screen.{c,h}` | Native QNX Screen `eglSubDriverMain` subdriver (`gsl_smmu_map` zero-copy + 1-frame `DEFER(4)`/`FLUSH(8)` async swapchain). |
 | `gen_trampolines.py` + `adreno_wrapper.c` | Generates 585 zero-overhead ARMv7 trampolines (213 `egl*` + 372 `gl*`) and `libEGL.so.1` forwarder stub, plus `eglCreatePbufferSurface` / `glGetString` / `eglGetProcAddress` wrappers. |
 | `phase0_test.c` / `phase1a_pbuffer_test.c` | Standalone compiler & offscreen Pbuffer GPU bring-up tests. |
-| `build.sh` | Cross-builds everything via `qnx65-armv7-toolchain:latest` Docker image into `dist/adreno-v127-shim/`. |
+| `CMakeLists.txt` | CMake targets for `libGLESv2.so.1`, `libEGL.so.1`, bring-up tests, and host ASan/UBSan + ABI CTest suites (driven by root `Makefile`). |
 
 ## Build & Regression Tests
 
 ```bash
 # 1. Fetch & SHA-256 verify the 4 Android V@127.0 blobs from Google's official
 #    AOSP Nexus 7 (flo MOB30X) Qualcomm driver archive into build/adreno-v127-blobs/
-#    (prompts to accept Qualcomm's embedded license, or pass --accept-license)
-./adreno-v127-shim/fetch-blobs.sh
+#    (prompts to accept Qualcomm's embedded license, or pass FETCH_BLOBS_FLAGS=--accept-license)
+make fetch-blobs
 
 # 2. Cross-build & run ABI + ASan/UBSan regression suite
-./adreno-v127-shim/build.sh
-./adreno-v127-shim/run_tests.sh
+make adreno-shim
+make test
 ```
 
 *(Pass a custom directory via `QFD_ANDROID_V127_DIR=/path/to/v127_blobs` to override `build/adreno-v127-blobs/`.)*
@@ -36,7 +36,7 @@ Outputs:
 - `dist/adreno-v127-shim/libEGL.so.1` (+ `libEGL.so` symlink)
 - `dist/adreno-v127-shim/phase0_test`, `dist/adreno-v127-shim/phase1a_pbuffer_test`
 
-`run_tests.sh` runs both static/binary ABI verification (`test_shim_abi.py`: 357/357 Android imports, 585 trampolines, SONAME/DT_NEEDED, kuser helper scan) and native ASan+UBSan concurrency/unit tests (`test_host_logic.c`: inverted cache flags, `MEMLIST` filter, async submit coalescing, duplicate mid-pass timestamps, `QUEUED` vs `RETIRED` checks, ring-full backpressure, DCVS hint, `os_compress`/`os_uncompress`).
+`make test` (via CTest `adreno_shim_abi` and `adreno_shim_host_logic`) runs both static/binary ABI verification (`test_shim_abi.py`: 357/357 Android imports, 585 trampolines, SONAME/DT_NEEDED, kuser helper scan) and native ASan+UBSan concurrency/unit tests (`test_host_logic.c`: inverted cache flags, `MEMLIST` filter, async submit coalescing, duplicate mid-pass timestamps, `QUEUED` vs `RETIRED` checks, ring-full backpressure, DCVS hint, `os_compress`/`os_uncompress`).
 
 ## Staging & Running on MHI2Q (Non-Destructive `/ramdisk`)
 

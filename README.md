@@ -16,39 +16,62 @@ Both drivers export drop-in `libEGL.so.1` + `libGLESv2.so.1` shared libraries th
 | [`benchmarks/swap-bench/`](benchmarks/swap-bench/README.md) | Standalone QNX Screen / EGL swapchain pacing & GPU memory stress benchmark (`qnx_swap_bench`). | `dist/benchmarks/qnx_swap_bench` |
 | [`docs/`](docs/) | Adreno 320 hardware architecture notes, optimization blueprints, driver comparison reports, and clean-room stock-driver RE summaries. | — |
 
-## Prerequisites
+## Prerequisites & Toolchain Setup
 
-- Docker with `qnx65-armv7-toolchain:latest` (from sibling `../qnx65-armv7-toolchain`).
-- For Mesa builds: `qnx65-mesa-builder:gcc15`, built once via:
+- **QNX 6.5 ARMv7 Cross-Toolchain:** [`luka-dev/qnx65-armv7-toolchain`](https://github.com/luka-dev/qnx65-armv7-toolchain) — self-contained Docker cross-toolchain (GCC 15.3.0, GNU binutils 2.47, CMake 3.31+, Meson, Ninja, `/opt/qnx-cross/qnx-armv7.cmake`, and QEMU QNX 6.5 test harness). See its [README](https://github.com/luka-dev/qnx65-armv7-toolchain#quick-start) for full setup and usage details.
   ```sh
-  docker build -t qnx65-mesa-builder:gcc15 -f mesa-freedreno/mesa-builder.Dockerfile mesa-freedreno
+  # Clone alongside this repo (or anywhere else and set QNX_TOOLCHAIN_DIR)
+  git clone https://github.com/luka-dev/qnx65-armv7-toolchain.git ../qnx65-armv7-toolchain
+  cd ../qnx65-armv7-toolchain
+
+  # Build the default :latest image (GCC 15.3 + Go + Rust), or lean :15 (GCC 15.3 C/C++ only):
+  ./host-scripts/qnx-run.sh build        # builds qnx65-armv7-toolchain:latest
+  # ./host-scripts/qnx-run.sh build 15   # lean C/C++-only alternative (pass QNX_DOCKER_IMAGE=qnx65-armv7-toolchain:15)
+
+  # Optional: build the QEMU runner image for QNX 6.5 runtime smoke tests
+  ./host-scripts/qnx-run.sh build qemu
   ```
-- For the Android `V@127.0` shim: fetch the 4 verified Android `.so` payloads directly from Google's official Nexus 7 (`flo`, `MOB30X`) Qualcomm AOSP driver package via `./build.sh fetch-blobs` (displays & prompts for Qualcomm's license, or pass `--accept-license`, saving into gitignored `build/adreno-v127-blobs/`), or point `QFD_ANDROID_V127_DIR` at your own directory containing `libadreno_utils.so`, `libsc-a3xx.so`, `libGLESv2_adreno.so`, and `libEGL_adreno.so`.
+  If your clone lives outside `../qnx65-armv7-toolchain`, export `QNX_TOOLCHAIN_DIR=/path/to/qnx65-armv7-toolchain` (used by `make toolchain-image`, `make test`'s `qnx-check-so` ELF/ABI audit, and QEMU smoke tests).
+- **Host build/test tools:** `make`, `cmake`, `ninja`, `docker`, and `python3` (for `make test` native host/CTest regression suites).
+- **Mesa builder image:** `qnx65-mesa-builder:gcc15` (built automatically on top of `QNX_DOCKER_IMAGE` by `make mesa` / `make mesa-image` from [`mesa-freedreno/mesa-builder.Dockerfile`](mesa-freedreno/mesa-builder.Dockerfile)).
+- **Android `V@127.0` shim payloads (optional):** Fetch the 4 verified Android `.so` payloads directly from Google's official Nexus 7 (`flo`, `MOB30X`) Qualcomm AOSP driver package via `make fetch-blobs` (displays & prompts for Qualcomm's license, or pass `FETCH_BLOBS_FLAGS=--accept-license`, saving into gitignored `build/adreno-v127-blobs/`), or pass `QFD_ANDROID_V127_DIR=/path/to/blobs` containing `libadreno_utils.so`, `libsc-a3xx.so`, `libGLESv2_adreno.so`, and `libEGL_adreno.so`.
+
+### Key Environment Variables
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `QNX_TOOLCHAIN_DIR` | `../qnx65-armv7-toolchain` | Path to local [`luka-dev/qnx65-armv7-toolchain`](https://github.com/luka-dev/qnx65-armv7-toolchain) clone (used for `qnx-check-so`, `qemu-run.sh`, and `make toolchain-image`). |
+| `QNX_DOCKER_IMAGE` | `qnx65-armv7-toolchain:latest` | Toolchain Docker image tag (also supports `qnx65-armv7-toolchain:15`). |
+| `QFD_ANDROID_V127_DIR` | `build/adreno-v127-blobs` | Directory containing the 4 Android `V@127.0` `.so` blobs (can be outside the repo). |
+| `QFD_JOBS` | `4` | Parallel Ninja/Meson build jobs. |
+| `WITH_DEQP` | `0` | Set to `1` to include the opt-in dEQP build in `make all`. |
 
 ## Quick Start
 
+The repository uses a top-level [`Makefile`](Makefile) driving a unified CMake + Ninja project ([`CMakeLists.txt`](CMakeLists.txt) / [`CMakePresets.json`](CMakePresets.json)) for all first-party QNX C/ASM targets and host tests, Meson + Ninja for Mesa Freedreno, and CMake `ExternalProject` (SHA-256-pinned `zlib` + `libpng`) for dEQP:
+
 ```sh
-# Build Mesa Freedreno A3xx (libEGL.so.1 + libGLESv2.so.1 + probes)
-./build.sh mesa
+# Build core stack (Mesa + NEON mem + probes + swap-bench + demos; + adreno-shim if blobs present)
+make
 
-# Fetch verified Android V@127.0 blobs (Google AOSP flo MOB30X) & build the shim
-./build.sh fetch-blobs
-./build.sh adreno-shim
+# Or build individual components:
+make mesa          # Mesa Freedreno A3xx (libEGL.so.1 + libGLESv2.so.1 + bench/probe)
+make fetch-blobs   # Fetch verified Android V@127.0 blobs (Google AOSP flo MOB30X)
+make adreno-shim   # Android V@127.0 QNX shim (libEGL.so.1 + libGLESv2.so.1 + bring-up tests)
+make neon-mem      # Standalone libqnx_neon_mem.so + test_neon_mem
+make probes        # GSL ABI probe + QFD winsys transport probes + test_tile4x4
+make swap-bench    # QNX Screen / EGL swapchain benchmark (auto-builds Mesa if needed)
+make mesa-demos    # qfd_egl_selftest + qfd_mesa_demo (auto-builds Mesa if needed)
 
-# Build NEON mem library, GSL/winsys probes, and swapchain benchmark
-./build.sh neon-mem
-./build.sh probes
-./build.sh swap-bench
+# Opt-in: fetch pinned VK-GL-CTS 3.2.14.0 & cross-build pinned zlib/libpng + dEQP-GLES2/3
+# (not built by `make all` unless `WITH_DEQP=1` is set)
+make deqp
 
-# Opt-in: fetch pinned VK-GL-CTS 3.2.14.0 source & cross-build dEQP-GLES2/3
-# (not built by `./build.sh all` unless `--with-deqp` or `QFD_BUILD_DEQP=1` is set)
-./build.sh deqp
-
-# Run host regression tests (mock-GSL, shim ABI + ASan/UBSan, Unicorn NEON)
-./build.sh test
+# Run CTest host suites (mock-GSL, tile4x4, ASan/UBSan shim, ABI, Unicorn NEON) + Mesa ELF checks
+make test
 
 # Package a self-contained Mesa tarball (libs, symbols, GLES/EGL headers)
-./build.sh package
+make package
 ```
 
 ## Runtime Integration for Consumers

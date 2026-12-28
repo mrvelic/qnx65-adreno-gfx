@@ -10,7 +10,7 @@ description: >-
 # Android Adreno 320 (`V@127.0`) QNX 6.5.0 Shim Runbook
 
 ## 1. Payload & Loader Architecture
-- **Driver payload (`build/adreno-v127-blobs/` or `${QFD_ANDROID_V127_DIR}`):** `libadreno_utils.so`, `libsc-a3xx.so`, `libGLESv2_adreno.so`, `libEGL_adreno.so` (fetched & SHA-256 verified from Google's official AOSP Nexus 7 2013 `flo` `MOB30X` Qualcomm driver archive via `./build.sh fetch-blobs`).
+- **Driver payload (`build/adreno-v127-blobs/` or `${QFD_ANDROID_V127_DIR}`):** `libadreno_utils.so`, `libsc-a3xx.so`, `libGLESv2_adreno.so`, `libEGL_adreno.so` (fetched & SHA-256 verified from Google's official AOSP Nexus 7 2013 `flo` `MOB30X` Qualcomm driver archive via `make fetch-blobs`).
 - **No Android `libc++.so` binary needed:** The 14-symbol C++ ABI shim resolves all 357/357 imports across all 4 Android DSOs (`libsc-a3xx.so` statically embeds LLVM).
 - **Custom ARM32 ELF loader (`adreno-v127-shim/android_elf_loader.c`):** Handles non-zero `min_vaddr` load bias, `DT_REL`, APS2 SLEB128 `DT_ANDROID_REL`, `JMPREL`, `DT_GNU_HASH`, `PT_ARM_EXIDX`, `MS_INVALIDATE_ICACHE`, and `INIT_ARRAY`.
 - **Mandatory Linux ARM32 kuser helper patching:** Before `mprotect`ing executable `PT_LOAD` segments, scan 4-byte-aligned literal pools in `libGLESv2_adreno.so` and patch `0xffff0fa0` (×5 `__kuser_memory_barrier`) and `0xffff0fc0` (×43 `__kuser_cmpxchg`) to QNX ARMv7 replacements in `arm_setjmp.S`.
@@ -45,7 +45,7 @@ description: >-
 ## 3. Build, Test, Stage & Verify Workflow
 1. **Cross-build & host regression suite (must pass before touching HU):**
    ```bash
-   ./adreno-v127-shim/build.sh && ./adreno-v127-shim/run_tests.sh
+   make adreno-shim && make test
    ```
    Verifies: 357/357 Android imports resolved, 372 `gl*` + 213 `egl*` + NEON exports, kuser literal scan (`{0xffff0fc0: 43, 0xffff0fa0: 5}`), and ASan+UBSan (`-fno-sanitize-recover=all`) host concurrency tests.
 2. **Payload discovery (`adreno_wrapper.c`):** Checks `QFD_ADRENO_DIR`, then `dladdr()` self-directory (locates the 4 Android `.so` payloads alongside `libGLESv2.so.1` automatically), then `/ramdisk/adreno_v127` and `/opt/adreno_v127`.

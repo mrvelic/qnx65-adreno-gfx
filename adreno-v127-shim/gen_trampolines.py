@@ -17,6 +17,15 @@ def get_exports(so_path, prefix):
                 syms.add(name)
     return sorted(syms)
 
+def write_if_changed(path, content):
+    if os.path.exists(path):
+        with open(path, "r") as f:
+            if f.read() == content:
+                return
+    with open(path, "w") as f:
+        f.write(content)
+
+
 def main():
     if len(sys.argv) != 3:
         print("usage: gen_trampolines.py <android_v127_dir> <out_dir>", file=sys.stderr)
@@ -33,60 +42,63 @@ def main():
 
     # 1. adreno_trampolines.S (linked into libGLESv2.so.1)
     #    gl* exported directly; egl* exported as qnx_adreno_<sym> (and egl* weak alias)
-    asm_path = os.path.join(out_dir, "adreno_trampolines.S")
-    with open(asm_path, "w") as f:
-        f.write("/* Auto-generated PIC-safe ARM32 tail-call trampolines for Android V@127.0 */\n")
-        f.write("    .syntax unified\n")
-        f.write("    .arch armv7-a\n")
-        f.write("    .arm\n\n")
-        f.write("    .data\n")
-        f.write("    .align 2\n")
-        f.write("    .global g_adreno_tramp_ptrs\n")
-        f.write("g_adreno_tramp_ptrs:\n")
-        f.write(f"    .space {len(all_syms) * 4}\n\n")
-        f.write("    .text\n")
-        for idx, (sym, is_gles) in enumerate(all_syms):
-            exp = sym if is_gles else f"qnx_adreno_{sym}"
-            f.write("    .align 2\n")
-            f.write(f"    .global {exp}\n")
-            f.write(f"    .type {exp}, %function\n")
-            if not is_gles:
-                f.write(f"    .weak {sym}\n")
-                f.write(f"    .set {sym}, {exp}\n")
-            f.write(f"{exp}:\n")
-            f.write("    ldr     ip, 1f\n")
-            f.write("2:  add     ip, pc, ip\n")
-            f.write("    ldr     ip, [ip]\n")
-            f.write("    bx      ip\n")
-            f.write(f"1:  .word   (g_adreno_tramp_ptrs + {idx * 4}) - (2b + 8)\n")
-            f.write(f"    .size {exp}, .-{exp}\n")
+    lines = [
+        "/* Auto-generated PIC-safe ARM32 tail-call trampolines for Android V@127.0 */\n",
+        "    .syntax unified\n",
+        "    .arch armv7-a\n",
+        "    .arm\n\n",
+        "    .data\n",
+        "    .align 2\n",
+        "    .global g_adreno_tramp_ptrs\n",
+        "g_adreno_tramp_ptrs:\n",
+        f"    .space {len(all_syms) * 4}\n\n",
+        "    .text\n",
+    ]
+    for idx, (sym, is_gles) in enumerate(all_syms):
+        exp = sym if is_gles else f"qnx_adreno_{sym}"
+        lines.append("    .align 2\n")
+        lines.append(f"    .global {exp}\n")
+        lines.append(f"    .type {exp}, %function\n")
+        if not is_gles:
+            lines.append(f"    .weak {sym}\n")
+            lines.append(f"    .set {sym}, {exp}\n")
+        lines.append(f"{exp}:\n")
+        lines.append("    ldr     ip, 1f\n")
+        lines.append("2:  add     ip, pc, ip\n")
+        lines.append("    ldr     ip, [ip]\n")
+        lines.append("    bx      ip\n")
+        lines.append(f"1:  .word   (g_adreno_tramp_ptrs + {idx * 4}) - (2b + 8)\n")
+        lines.append(f"    .size {exp}, .-{exp}\n")
+    write_if_changed(os.path.join(out_dir, "adreno_trampolines.S"), "".join(lines))
 
     # 2. adreno_trampolines_table.h
-    hdr_path = os.path.join(out_dir, "adreno_trampolines_table.h")
-    with open(hdr_path, "w") as f:
-        f.write("/* Auto-generated symbol table for adreno_wrapper.c */\n")
-        f.write("typedef struct { const char *name; int is_gles; } adreno_tramp_desc_t;\n")
-        f.write(f"#define ADRENO_TRAMP_COUNT {len(all_syms)}\n")
-        f.write("static const adreno_tramp_desc_t g_adreno_tramp_descs[ADRENO_TRAMP_COUNT] = {\n")
-        for sym, is_gles in all_syms:
-            f.write(f'   {{ "{sym}", {is_gles} }},\n')
-        f.write("};\n")
+    lines = [
+        "/* Auto-generated symbol table for adreno_wrapper.c */\n",
+        "typedef struct { const char *name; int is_gles; } adreno_tramp_desc_t;\n",
+        f"#define ADRENO_TRAMP_COUNT {len(all_syms)}\n",
+        "static const adreno_tramp_desc_t g_adreno_tramp_descs[ADRENO_TRAMP_COUNT] = {\n",
+    ]
+    for sym, is_gles in all_syms:
+        lines.append(f'   {{ "{sym}", {is_gles} }},\n')
+    lines.append("};\n")
+    write_if_changed(os.path.join(out_dir, "adreno_trampolines_table.h"), "".join(lines))
 
     # 3. libegl_stub.S (linked into libEGL.so.1 -> forwards every egl* to libGLESv2.so.1)
-    egl_asm = os.path.join(out_dir, "libegl_stub.S")
-    with open(egl_asm, "w") as f:
-        f.write("/* Auto-generated thin libEGL.so.1 forwarding all egl* to libGLESv2.so.1 */\n")
-        f.write("    .syntax unified\n")
-        f.write("    .arch armv7-a\n")
-        f.write("    .arm\n")
-        f.write("    .text\n")
-        for sym in egl_syms:
-            f.write("    .align 2\n")
-            f.write(f"    .global {sym}\n")
-            f.write(f"    .type {sym}, %function\n")
-            f.write(f"{sym}:\n")
-            f.write(f"    b       qnx_adreno_{sym}(PLT)\n")
-            f.write(f"    .size {sym}, .-{sym}\n")
+    lines = [
+        "/* Auto-generated thin libEGL.so.1 forwarding all egl* to libGLESv2.so.1 */\n",
+        "    .syntax unified\n",
+        "    .arch armv7-a\n",
+        "    .arm\n",
+        "    .text\n",
+    ]
+    for sym in egl_syms:
+        lines.append("    .align 2\n")
+        lines.append(f"    .global {sym}\n")
+        lines.append(f"    .type {sym}, %function\n")
+        lines.append(f"{sym}:\n")
+        lines.append(f"    b       qnx_adreno_{sym}(PLT)\n")
+        lines.append(f"    .size {sym}, .-{sym}\n")
+    write_if_changed(os.path.join(out_dir, "libegl_stub.S"), "".join(lines))
 
     print(f"Generated {len(egl_syms)} egl* + {len(gl_syms)} gl* = {len(all_syms)} trampolines in {out_dir}")
 

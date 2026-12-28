@@ -4,12 +4,10 @@ Standalone ARMv7 QNX 6.5 EGL/GLES2 diagnostic tool for comparing swapchain pacin
 
 ## Building
 
-From the repository root (cross-compiles automatically inside `qnx65-armv7-toolchain:latest`):
+From the repository root (cross-compiles automatically via CMake + Ninja inside `qnx65-armv7-toolchain:latest`):
 
 ```sh
-make -C benchmarks/swap-bench
-# or:
-./build.sh swap-bench
+make swap-bench
 ```
 
 Outputs:

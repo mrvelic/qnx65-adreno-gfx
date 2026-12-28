@@ -1,0 +1,54 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 22,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "qnx-armv7",
+      "displayName": "QNX 6.5 ARMv7 (container cross-build)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/cmake-qnx",
+      "toolchainFile": "/opt/qnx-cross/qnx-armv7.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CMAKE_SKIP_BUILD_RPATH": "ON",
+        "CMAKE_SKIP_INSTALL_RPATH": "ON",
+        "QFD_BUILD_HOST_TESTS": "OFF"
+      }
+    },
+    {
+      "name": "host-test",
+      "displayName": "Linux host regression tests (ASan + UBSan + CTest)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/cmake-host",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "QFD_BUILD_HOST_TESTS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "qnx-armv7",
+      "configurePreset": "qnx-armv7"
+    },
+    {
+      "name": "host-test",
+      "configurePreset": "host-test"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "host-test",
+      "configurePreset": "host-test",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

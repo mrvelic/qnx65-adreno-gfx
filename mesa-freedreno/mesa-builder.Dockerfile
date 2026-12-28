@@ -1,4 +1,5 @@
-FROM qnx65-armv7-toolchain:latest
+ARG BASE_IMAGE=qnx65-armv7-toolchain:latest
+FROM ${BASE_IMAGE}
 
 USER root
 RUN apt-get update && \

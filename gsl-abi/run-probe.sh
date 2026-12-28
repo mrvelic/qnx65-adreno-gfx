@@ -33,7 +33,7 @@ done
 
 [ -x "$SSH_SCRIPT" ] || { echo "missing SSH helper: $SSH_SCRIPT" >&2; exit 1; }
 if [ "$build" -eq 1 ]; then
-   "$HERE/build-probe.sh"
+   make -C "$ROOT" gsl-abi
 fi
 [ -f "$BINARY" ] || { echo "missing probe binary: $BINARY" >&2; exit 1; }
 

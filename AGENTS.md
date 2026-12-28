@@ -13,8 +13,8 @@ description: Workspace rules and QNX 6.5 / Adreno 320 engineering invariants for
 ## 2. Skills & Verification Workflow
 - Read `.agents/skills/qnx-freedreno-mesa/SKILL.md` before modifying Mesa patches or overlays.
 - Read `.agents/skills/qnx-android-adreno-shim/SKILL.md` before modifying `adreno-v127-shim/`.
-- After every Mesa build (`./build.sh mesa`), verify `qnx-check-so`, zero dynamic `memcpy`/`memset`/`memmove` imports, clean `NEEDED` (`libz.so.2`, `libm.so.2`, `libc.so.3`), and QEMU QNX 6.5 `dlopen(RTLD_NOW)` smoke tests (`../qnx65-armv7-toolchain/tests/qemu-run.sh`).
-- After every shim build (`./build.sh adreno-shim`), run `./adreno-v127-shim/run_tests.sh` (357/357 Android imports, 585 trampolines, kuser scan, ASan+UBSan concurrency suite).
+- After every Mesa build (`make mesa`), run `make test` (verifies `qnx-check-so`, zero dynamic `memcpy`/`memset`/`memmove` imports, clean `NEEDED` `libz.so.2`/`libm.so.2`/`libc.so.3`, and host tests) plus QEMU QNX 6.5 `dlopen(RTLD_NOW)` smoke tests (`../qnx65-armv7-toolchain/tests/qemu-run.sh`).
+- After every shim build (`make adreno-shim`), run `make test` (or `ctest --preset host-test -R adreno_shim` for 357/357 Android imports, 585 trampolines, kuser scan, and ASan+UBSan concurrency suite).
 
 ## 3. Confirmed Anti-Patterns (Do Not Re-Attempt)
 - **Mesa `u_threaded_context` (`QFD_TC=1`) on A320:** Causes 128B const-upload over-reads, 5000ms GPU hangs, and HU watchdog reboots.

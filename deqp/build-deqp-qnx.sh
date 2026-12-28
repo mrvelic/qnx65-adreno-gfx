@@ -9,56 +9,14 @@ WORK="${DEQP_WORK_DIR:-$ROOT/build/deqp-qnx}"
 IMAGE="${QNX_DOCKER_IMAGE:-qnx65-armv7-toolchain:latest}"
 MESA_INCLUDE="${QFD_MESA_SRC:-$ROOT/build/mesa-freedreno-src}/include"
 MESA_LIBS="${QFD_MESA_ARTIFACTS:-$ROOT/dist/mesa-freedreno}"
-CMAKE_VER="3.28.6"
-CMAKE_DIR="$WORK/cmake-${CMAKE_VER}-linux-x86_64"
 
-[[ -d "$MESA_INCLUDE/EGL" ]] || { echo "ERROR: missing $MESA_INCLUDE/EGL (run build-mesa-qnx.sh first)" >&2; exit 1; }
-[[ -f "$MESA_LIBS/libEGL.so.1" ]] || { echo "ERROR: missing $MESA_LIBS/libEGL.so.1 (run build-mesa-qnx.sh first)" >&2; exit 1; }
+[[ -d "$MESA_INCLUDE/EGL" ]] || { echo "ERROR: missing $MESA_INCLUDE/EGL (run 'make mesa' first)" >&2; exit 1; }
+[[ -f "$MESA_LIBS/libEGL.so.1" ]] || { echo "ERROR: missing $MESA_LIBS/libEGL.so.1 (run 'make mesa' first)" >&2; exit 1; }
 
-mkdir -p "$WORK/deps-src" "$WORK/toolchains"
+mkdir -p "$WORK/toolchains"
 cp "$HERE/qnx-armv7-mib2q.cmake" "$WORK/toolchains/qnx-armv7-mib2q.cmake"
 
-# 1. CMake >= 3.20 (toolchain container ships 3.18)
-if [[ ! -x "$CMAKE_DIR/bin/cmake" ]]; then
-   echo ">> fetching CMake $CMAKE_VER..."
-   curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VER}/cmake-${CMAKE_VER}-linux-x86_64.tar.gz" \
-      -o "$WORK/cmake-${CMAKE_VER}-linux-x86_64.tar.gz"
-   tar -C "$WORK" -xzf "$WORK/cmake-${CMAKE_VER}-linux-x86_64.tar.gz"
-fi
-
-# 2. Cross-build zlib + libpng into $WORK/stage
-if [[ ! -f "$WORK/stage/lib/libpng18.so.18" && ! -f "$WORK/stage/lib/libpng16.so.16" ]]; then
-   [[ -d "$WORK/deps-src/zlib" ]] || git clone --depth 1 https://github.com/madler/zlib.git "$WORK/deps-src/zlib"
-   [[ -d "$WORK/deps-src/libpng" ]] || git clone --depth 1 https://github.com/pnggroup/libpng.git "$WORK/deps-src/libpng"
-
-   docker run --rm --platform=linux/amd64 --user "$(id -u):$(id -g)" -e HOME=/tmp \
-      -v "$WORK:/work" "$IMAGE" bash -euo pipefail -c "
-export PATH=/opt/qnx650/host/linux/x86/usr/bin:\$PATH
-CM=/work/cmake-${CMAKE_VER}-linux-x86_64/bin/cmake
-TC=/opt/qnx-cross/qnx-armv7.cmake
-STAGE=/work/stage
-FLAGS='-march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=softfp -Os -ffunction-sections -fdata-sections'
-build_dep() {
-   local src=\$1 name=\$2
-   rm -rf /work/bb-\$name
-   \$CM -S \$src -B /work/bb-\$name -G Ninja \
-      -DCMAKE_TOOLCHAIN_FILE=\$TC \
-      -DCMAKE_BUILD_TYPE=MinSizeRel \
-      -DCMAKE_C_FLAGS=\"\$FLAGS\" \
-      -DCMAKE_INSTALL_PREFIX=\$STAGE \
-      -DCMAKE_PREFIX_PATH=\$STAGE \
-      -DCMAKE_FIND_ROOT_PATH=\"\$STAGE\" \
-      -DZLIB_BUILD_EXAMPLES=OFF -DPNG_TESTS=OFF -DPNG_TOOLS=OFF \
-      -DZLIB_ROOT=\$STAGE -DZLIB_INCLUDE_DIR=\$STAGE/include -DZLIB_LIBRARY=\$STAGE/lib/libz.a
-   \$CM --build /work/bb-\$name -j\"\$(nproc)\"
-   \$CM --install /work/bb-\$name
-}
-build_dep /work/deps-src/zlib zlib
-build_dep /work/deps-src/libpng libpng
-"
-fi
-
-# 3. Fetch pinned VK-GL-CTS 3.2.14.0 source via fetch-cts.sh and apply QNX GLES-only patch
+# 1. Fetch pinned VK-GL-CTS 3.2.14.0 source via fetch-cts.sh and apply QNX GLES-only patch
 CTS_DIR="$WORK/cts"
 "$HERE/fetch-cts.sh" "$CTS_DIR"
 PATCH="$HERE/vk-gl-cts-3.2.14.0-qnx-gles-only.patch"
@@ -74,24 +32,40 @@ fi
 mkdir -p "$CTS_DIR/targets/qnx-mib2q"
 cp "$HERE/targets/qnx-mib2q/"* "$CTS_DIR/targets/qnx-mib2q/"
 
-# 4. Configure, build, and strip deqp-gles2 & deqp-gles3
+# 2. Cross-build pinned zlib + libpng (CMake ExternalProject, SHA-256 verified)
+#    and configure/build/strip deqp-gles2 & deqp-gles3 in one container invocation
+#    using the container's native CMake (>= 3.31) + Ninja.
 docker run --rm --platform=linux/amd64 --user "$(id -u):$(id -g)" -e HOME=/tmp \
    -v "$WORK:/work" \
+   -v "$HERE/deps:/deqp-deps:ro" \
    -v "$MESA_INCLUDE:/mesa-include:ro" \
    -v "$MESA_LIBS:/mesa-libs:ro" \
-   "$IMAGE" bash -euo pipefail -c "
-export PATH=\$QNX_HOST/usr/bin:\$PATH
-/work/cmake-${CMAKE_VER}-linux-x86_64/bin/cmake -S /work/cts -B /work/build -G Ninja \
-   -DCMAKE_TOOLCHAIN_FILE=/work/toolchains/qnx-armv7-mib2q.cmake \
-   -DCMAKE_BUILD_TYPE=MinSizeRel \
-   -DDEQP_TARGET=qnx-mib2q \
-   -DDE_OS=DE_OS_QNX -DDE_CPU=DE_CPU_ARM \
-   -DCMAKE_PREFIX_PATH=/work/stage
-/work/cmake-${CMAKE_VER}-linux-x86_64/bin/cmake --build /work/build --target deqp-gles2 deqp-gles3 -j\"\$(nproc)\"
+   "$IMAGE" bash -euo pipefail -c '
+export PATH=/opt/qnx650/host/linux/x86/usr/bin:$PATH
+
+if [[ ! -f /work/stage/lib/libpng16.so.16 && ! -f /work/stage/lib/libpng18.so.18 ]]; then
+   echo ">> building pinned zlib + libpng via CMake ExternalProject..."
+   cmake -S /deqp-deps -B /work/deps-build -G Ninja \
+      -DDEQP_STAGE_DIR=/work/stage \
+      -DDEQP_DOWNLOAD_DIR=/work/downloads
+   cmake --build /work/deps-build -j"$(nproc)"
+fi
+
+if [[ ! -f /work/build/build.ninja ]]; then
+   cmake -S /work/cts -B /work/build -G Ninja \
+      -DCMAKE_TOOLCHAIN_FILE=/work/toolchains/qnx-armv7-mib2q.cmake \
+      -DCMAKE_BUILD_TYPE=MinSizeRel \
+      -DDEQP_TARGET=qnx-mib2q \
+      -DDE_OS=DE_OS_QNX -DDE_CPU=DE_CPU_ARM \
+      -DCMAKE_PREFIX_PATH=/work/stage
+fi
+
+cmake --build /work/build --target deqp-gles2 deqp-gles3 -j"$(nproc)"
 cp /work/build/modules/gles2/deqp-gles2 /work/deqp-gles2-stripped
 cp /work/build/modules/gles3/deqp-gles3 /work/deqp-gles3-stripped
-/opt/qnx650/host/linux/x86/usr/bin/ntoarmv7-strip /work/deqp-gles2-stripped /work/deqp-gles3-stripped
-"
+/opt/qnx650/host/linux/x86/usr/bin/ntoarmv7-strip \
+   /work/deqp-gles2-stripped /work/deqp-gles3-stripped
+'
 
-# 5. Package deployable HU tarball
+# 3. Package deployable HU tarball
 "$HERE/package-deqp-qnx.sh" "$WORK"

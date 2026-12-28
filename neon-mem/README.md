@@ -11,12 +11,13 @@ Standalone, self-contained `LD_PRELOAD` shared library providing ARMv7-A NEON `m
 ## Build & Verify
 
 ```bash
-./neon-mem/build.sh
+make neon-mem
+make test
 ```
 
 Produces:
 - `dist/neon-mem/libqnx_neon_mem.so`
-- `dist/neon-mem/test_neon_mem` (QNX ARMv7 test binary; host build also runs exhaustive verification under `qemu-arm` or Unicorn ARMv7-A NEON).
+- `dist/neon-mem/test_neon_mem` (QNX ARMv7 test binary; `make test` runs Unicorn ARMv7-A NEON verification via CTest).
 
 ## Opt-In Usage on Head Unit
 

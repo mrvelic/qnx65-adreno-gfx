@@ -36,7 +36,7 @@ The current evidence report is
 non-submitting loader/open/getinfo probe:
 
 ```sh
-./gsl-abi/build-probe.sh
+make gsl-abi
 ./gsl-abi/run-probe.sh
 ```
 

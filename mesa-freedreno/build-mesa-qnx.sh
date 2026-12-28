@@ -114,68 +114,80 @@ mesa_src_container="$(container_path "$MESA_SRC")"
 mesa_build_container="$(container_path "$MESA_BUILD")"
 cross_file_container="$(container_path "$HERE/mesa-qnx-armv7.ini")"
 
-meson_options=(
-   -Dbuildtype=release
-   -Db_ndebug=true
-   -Dgallium-drivers=freedreno
-   -Dvulkan-drivers=[]
-   -Dplatforms=[]
-   -Degl=disabled
-   -Dglx=disabled
-   -Dgbm=disabled
-   -Dgles1=disabled
-   -Dgles2=enabled
-   -Dopengl=true
-   -Dllvm=disabled
-   -Dshared-glapi=disabled
-   -Dshader-cache=enabled
-   -Dshader-cache-max-size=64M
-   -Dbuild-tests=false
-   -Dtools=[]
-   -Dvideo-codecs=[]
-   -Dlibunwind=disabled
-   -Dvalgrind=disabled
-   -Dzstd=disabled
-)
-
 DOCKER_USER_ARGS=(--user "$(id -u):$(id -g)" -e HOME=/tmp)
+SYMBOLS="${QFD_MESA_SYMBOLS:-$ROOT/dist/symbols}"
+mkdir -p "$ARTIFACTS" "$SYMBOLS"
 
-if [[ -f "$MESA_BUILD/build.ninja" ]]; then
-   docker run --rm --platform=linux/amd64 "${DOCKER_USER_ARGS[@]}" \
-      -v "$ROOT:/src" -w /src "$BUILDER_IMAGE" \
-      meson configure "$mesa_build_container" "${meson_options[@]}"
-else
-   [[ ! -e "$MESA_BUILD" || -d "$MESA_BUILD" ]] ||
-      die "build path exists and is not a directory: $MESA_BUILD"
-   docker run --rm --platform=linux/amd64 "${DOCKER_USER_ARGS[@]}" \
-      -v "$ROOT:/src" -w /src "$BUILDER_IMAGE" \
-      meson setup "$mesa_build_container" "$mesa_src_container" \
-      --cross-file="$cross_file_container" "${meson_options[@]}"
-fi
+artifacts_container="$(container_path "$ARTIFACTS")"
+symbols_container="$(container_path "$SYMBOLS")"
 
-targets=(
-   src/freedreno/drm/libfreedreno_drm.a
-   src/freedreno/ir3/libfreedreno_ir3.a
-   src/gallium/winsys/freedreno/drm/libfreedrenowinsys.a
-   src/gallium/drivers/freedreno/libfreedreno.a
-   src/gallium/drivers/freedreno/qnx/qnx-freedreno-screen-probe
-   src/gallium/drivers/freedreno/qnx/qnx-freedreno-gles2-bench
-   src/gallium/drivers/freedreno/qnx/libGLESv2.so.1
-   src/gallium/drivers/freedreno/qnx/libEGL.so.1
-)
+[[ ! -e "$MESA_BUILD" || -d "$MESA_BUILD" ]] ||
+   die "build path exists and is not a directory: $MESA_BUILD"
 
+# Run Meson setup/configure, Ninja build, thin-archive flattening, artifact
+# staging, stripping, and symbol verification in a single Docker invocation.
 docker run --rm --platform=linux/amd64 "${DOCKER_USER_ARGS[@]}" \
-   -v "$ROOT:/src" -w /src "$BUILDER_IMAGE" \
-   ninja -C "$mesa_build_container" -j"$JOBS" "${targets[@]}"
-
-mkdir -p "$ARTIFACTS"
-# Meson >= 1.7 + GNU binutils 2.47 builds uninstalled static libraries as thin
-# archives (`!<thin>`) with build-dir-relative paths. Materialize standalone
-# archives in $ARTIFACTS so copied .a files are self-contained and `nm` works.
-docker run --rm --platform=linux/amd64 "${DOCKER_USER_ARGS[@]}" \
-   -v "$ROOT:/src" -w "$mesa_build_container" "$BUILDER_IMAGE" \
+   -v "$ROOT:/src" -w /src \
+   -e MESA_SRC_C="$mesa_src_container" \
+   -e MESA_BUILD_C="$mesa_build_container" \
+   -e CROSS_FILE_C="$cross_file_container" \
+   -e ARTIFACTS_C="$artifacts_container" \
+   -e SYMBOLS_C="$symbols_container" \
+   -e JOBS="$JOBS" \
+   -e RECONFIGURE="${QFD_MESA_RECONFIGURE:-0}" \
+   "$BUILDER_IMAGE" \
    bash -euo pipefail -c '
-   AR=/opt/qnx650/host/linux/x86/usr/bin/arm-unknown-nto-qnx6.5.0eabi-ar
+   meson_options=(
+      -Dbuildtype=release
+      -Db_ndebug=true
+      -Dgallium-drivers=freedreno
+      -Dvulkan-drivers=[]
+      -Dplatforms=[]
+      -Degl=disabled
+      -Dglx=disabled
+      -Dgbm=disabled
+      -Dgles1=disabled
+      -Dgles2=enabled
+      -Dopengl=true
+      -Dllvm=disabled
+      -Dshared-glapi=disabled
+      -Dshader-cache=enabled
+      -Dshader-cache-max-size=64M
+      -Dbuild-tests=false
+      -Dtools=[]
+      -Dvideo-codecs=[]
+      -Dlibunwind=disabled
+      -Dvalgrind=disabled
+      -Dzstd=disabled
+   )
+
+   if [[ ! -f "$MESA_BUILD_C/build.ninja" ]]; then
+      meson setup "$MESA_BUILD_C" "$MESA_SRC_C" \
+         --cross-file="$CROSS_FILE_C" "${meson_options[@]}"
+   elif [[ "$RECONFIGURE" == "1" ]]; then
+      meson configure "$MESA_BUILD_C" "${meson_options[@]}"
+   fi
+
+   targets=(
+      src/freedreno/drm/libfreedreno_drm.a
+      src/freedreno/ir3/libfreedreno_ir3.a
+      src/gallium/winsys/freedreno/drm/libfreedrenowinsys.a
+      src/gallium/drivers/freedreno/libfreedreno.a
+      src/gallium/drivers/freedreno/qnx/qnx-freedreno-screen-probe
+      src/gallium/drivers/freedreno/qnx/qnx-freedreno-gles2-bench
+      src/gallium/drivers/freedreno/qnx/libGLESv2.so.1
+      src/gallium/drivers/freedreno/qnx/libEGL.so.1
+   )
+   ninja -C "$MESA_BUILD_C" -j"$JOBS" "${targets[@]}"
+
+   # Meson >= 1.7 + GNU binutils 2.47 builds uninstalled static libraries as thin
+   # archives (`!<thin>`) with build-dir-relative paths. Materialize standalone
+   # archives in ARTIFACTS_C so copied .a files are self-contained and `nm` works.
+   TOOL_PREFIX=/opt/qnx650/host/linux/x86/usr/bin/arm-unknown-nto-qnx6.5.0eabi-
+   AR="${TOOL_PREFIX}ar"
+   STRIP="${TOOL_PREFIX}strip"
+   NM="${TOOL_PREFIX}nm"
+
    copy_ar() {
       local src="$1" dst="$2"
       rm -f "$dst"
@@ -185,47 +197,37 @@ docker run --rm --platform=linux/amd64 "${DOCKER_USER_ARGS[@]}" \
          cp "$src" "$dst"
       fi
    }
-   copy_ar src/freedreno/drm/libfreedreno_drm.a "'"$(container_path "$ARTIFACTS/libfreedreno_qnx_drm.a")"'"
-   copy_ar src/freedreno/ir3/libfreedreno_ir3.a "'"$(container_path "$ARTIFACTS/libfreedreno_ir3.a")"'"
-   copy_ar src/gallium/winsys/freedreno/drm/libfreedrenowinsys.a "'"$(container_path "$ARTIFACTS/libfreedreno_qnx_winsys.a")"'"
-   copy_ar src/gallium/drivers/freedreno/libfreedreno.a "'"$(container_path "$ARTIFACTS/libfreedreno_a3xx_gallium.a")"'"
+
+   (
+      cd "$MESA_BUILD_C"
+      copy_ar src/freedreno/drm/libfreedreno_drm.a "$ARTIFACTS_C/libfreedreno_qnx_drm.a"
+      copy_ar src/freedreno/ir3/libfreedreno_ir3.a "$ARTIFACTS_C/libfreedreno_ir3.a"
+      copy_ar src/gallium/winsys/freedreno/drm/libfreedrenowinsys.a "$ARTIFACTS_C/libfreedreno_qnx_winsys.a"
+      copy_ar src/gallium/drivers/freedreno/libfreedreno.a "$ARTIFACTS_C/libfreedreno_a3xx_gallium.a"
+   )
+
+   for bin in qnx-freedreno-screen-probe qnx-freedreno-gles2-bench libGLESv2.so.1 libEGL.so.1; do
+      cp "$MESA_BUILD_C/src/gallium/drivers/freedreno/qnx/$bin" "$ARTIFACTS_C/$bin.debug"
+      cp "$ARTIFACTS_C/$bin.debug" "$ARTIFACTS_C/$bin"
+   done
+   ln -sf libGLESv2.so.1 "$ARTIFACTS_C/libGLESv2.so"
+   ln -sf libEGL.so.1 "$ARTIFACTS_C/libEGL.so"
+
+   # Keep unstripped copies for off-target profiling (ra_prof_report.py keys by basename).
+   cp "$ARTIFACTS_C/libGLESv2.so.1.debug" "$SYMBOLS_C/libGLESv2.so.1"
+   cp "$ARTIFACTS_C/libEGL.so.1.debug" "$SYMBOLS_C/libEGL.so.1"
+
+   "$STRIP" \
+      "$ARTIFACTS_C/qnx-freedreno-screen-probe" \
+      "$ARTIFACTS_C/qnx-freedreno-gles2-bench" \
+      "$ARTIFACTS_C/libGLESv2.so.1" \
+      "$ARTIFACTS_C/libEGL.so.1"
+
+   nm_output="$("$NM" "$ARTIFACTS_C/libfreedreno_qnx_drm.a")"
+   grep -q " T qnx_device_new$" <<<"$nm_output" || { echo "error: qnx_device_new missing" >&2; exit 1; }
+   grep -q " T qnx_pipe_new$" <<<"$nm_output" || { echo "error: qnx_pipe_new missing" >&2; exit 1; }
+   grep -q " T qfd_pipe_submit$" <<<"$nm_output" || { echo "error: qfd_pipe_submit missing" >&2; exit 1; }
 '
-cp "$MESA_BUILD/src/gallium/drivers/freedreno/qnx/qnx-freedreno-screen-probe" \
-   "$ARTIFACTS/qnx-freedreno-screen-probe.debug"
-cp "$ARTIFACTS/qnx-freedreno-screen-probe.debug" \
-   "$ARTIFACTS/qnx-freedreno-screen-probe"
-cp "$MESA_BUILD/src/gallium/drivers/freedreno/qnx/qnx-freedreno-gles2-bench" \
-   "$ARTIFACTS/qnx-freedreno-gles2-bench.debug"
-cp "$ARTIFACTS/qnx-freedreno-gles2-bench.debug" \
-   "$ARTIFACTS/qnx-freedreno-gles2-bench"
-cp "$MESA_BUILD/src/gallium/drivers/freedreno/qnx/libGLESv2.so.1" \
-   "$ARTIFACTS/libGLESv2.so.1.debug"
-cp "$ARTIFACTS/libGLESv2.so.1.debug" \
-   "$ARTIFACTS/libGLESv2.so.1"
-cp "$MESA_BUILD/src/gallium/drivers/freedreno/qnx/libEGL.so.1" \
-   "$ARTIFACTS/libEGL.so.1.debug"
-cp "$ARTIFACTS/libEGL.so.1.debug" \
-   "$ARTIFACTS/libEGL.so.1"
-ln -sf libGLESv2.so.1 "$ARTIFACTS/libGLESv2.so"
-ln -sf libEGL.so.1 "$ARTIFACTS/libEGL.so"
-
-# Keep unstripped copies for off-target profiling: ra_prof_report.py keys
-# symbols by the basename of the on-target path, so the symbols dir must hold
-# the pre-strip ELFs under exactly those names (alongside the .debug copies
-# in ARTIFACTS).  The strip step below only touches the deployable ARTIFACTS
-# copies; the MESA_BUILD originals and .debug/symbols copies stay symbolised.
-SYMBOLS="${QFD_MESA_SYMBOLS:-$ROOT/dist/symbols}"
-mkdir -p "$SYMBOLS"
-cp "$ARTIFACTS/libGLESv2.so.1.debug" "$SYMBOLS/libGLESv2.so.1"
-cp "$ARTIFACTS/libEGL.so.1.debug" "$SYMBOLS/libEGL.so.1"
-
-docker run --rm --platform=linux/amd64 "${DOCKER_USER_ARGS[@]}" \
-   -v "$ROOT:/src" -w /src "$BUILDER_IMAGE" \
-   /opt/qnx650/host/linux/x86/usr/bin/arm-unknown-nto-qnx6.5.0eabi-strip \
-   "$(container_path "$ARTIFACTS/qnx-freedreno-screen-probe")" \
-   "$(container_path "$ARTIFACTS/qnx-freedreno-gles2-bench")" \
-   "$(container_path "$ARTIFACTS/libGLESv2.so.1")" \
-   "$(container_path "$ARTIFACTS/libEGL.so.1")"
 
 shasum -a 256 "$ARTIFACTS"/*.a \
    "$ARTIFACTS/qnx-freedreno-screen-probe" \
@@ -238,14 +240,6 @@ shasum -a 256 "$ARTIFACTS"/*.a \
    "$ARTIFACTS/libEGL.so.1.debug" \
    > "$ARTIFACTS/SHA256SUMS"
 printf '%s\n' "$MESA_COMMIT" > "$ARTIFACTS/MESA_COMMIT"
-
-nm_output="$(docker run --rm --platform=linux/amd64 "${DOCKER_USER_ARGS[@]}" \
-   -v "$ROOT:/src" -w /src "$BUILDER_IMAGE" \
-   /opt/qnx650/host/linux/x86/usr/bin/arm-unknown-nto-qnx6.5.0eabi-nm \
-   "$(container_path "$ARTIFACTS/libfreedreno_qnx_drm.a")")"
-grep -q ' T qnx_device_new$' <<<"$nm_output" || die "qnx_device_new missing"
-grep -q ' T qnx_pipe_new$' <<<"$nm_output" || die "qnx_pipe_new missing"
-grep -q ' T qfd_pipe_submit$' <<<"$nm_output" || die "qfd_pipe_submit missing"
 
 echo ">> QNX/ARM A3xx static driver + screen probe build PASS"
 file "$ARTIFACTS"/*.a "$ARTIFACTS"/qnx-freedreno-screen-probe
