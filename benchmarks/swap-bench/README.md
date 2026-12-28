@@ -92,7 +92,7 @@ Both the stripped binary and a self-contained launcher wrapper are deployed dire
 - `--time-based`: move primary bar at `512 px/sec` instead of `16 px/frame`.
 - `--vsync`: also call `screen_wait_vsync()` in `paced-60` / `low-30` / `low-20` / `stress`.
 - `--csv <path>`: write per-frame `mode,frame,t_ms,draw_ms,swap_ms,vsync_ms,total_ms`.
-- `--driver <mesa|adreno|stock>` (`run-swap-bench.sh` only): select Mesa Freedreno (`$RA_DIR/lib`, default), Android `V@127.0` shim (`$RA_DIR/lib/adreno_v127` + `QFD_ADRENO_DIR=/fs/sda0/retroarch/adreno_v127`), or stock QNX Adreno (`/mnt/app/eso/lib`).
+- `--driver <mesa|adreno|stock>` (`run-swap-bench.sh` only): select Mesa Freedreno (`$QFD_MESA_LIB_DIR` or `$WORK_DIR/lib`, default), Android `V@127.0` shim (`$QFD_ADRENO_DIR`, `$WORK_DIR/lib/adreno_v127`, or `/ramdisk/adreno_v127`), or stock QNX Adreno (`/mnt/app/eso/lib`).
 - `--help`: show CLI usage.
 
 ## Summary Output

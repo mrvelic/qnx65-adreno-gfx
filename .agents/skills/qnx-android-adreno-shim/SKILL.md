@@ -37,7 +37,7 @@ description: >-
 - **`os_*` helper invariants:** `os_mutex_create` **must** use `PTHREAD_MUTEX_RECURSIVE` (else `libEGL_adreno.so` deadlocks); `os_tls_alloc` returns `pthread_key + 1` (`-1` on error); `os_timedWaitOnSemaphore` timeout is in **seconds**; `os_timestamp` returns `int64_t` **milliseconds**; `os_compress`/`os_uncompress` are safe as symmetric NEON identity copies (`core_glLinkProgram` allocates `src_len + 0x200`).
 
 ### QNX Screen Subdriver (`qnx_eglsub_screen.c`, `adreno_wrapper.c`)
-- **`drv[6]` (`FixupConfig`):** Enable `EGL_WINDOW_BIT` (`cfg[0xf] |= 4`) on 8-8-8-8 configs while keeping all configs valid for Pbuffers (required by RetroArch and dEQP).
+- **`drv[6]` (`FixupConfig`):** Enable `EGL_WINDOW_BIT` (`cfg[0xf] |= 4`) on 8-8-8-8 configs while keeping all configs valid for Pbuffers (required by windowed EGL clients and dEQP).
 - **`drv[21]` (`GetSurfaceAttributes`):** `{w, h, 32, stride_bytes, 0, 0}`; **`drv[26]` (`GetPixelOffsets`):** `{r=16, g=8, b=0, a=24}`.
 - **Swapchain (`drv[0xe]`):** Enforce 1-frame `swap_in_progress` gate (`libscreen` deadlocks on 2 concurrent `DEFER(4)` posts), run `eglTimestampListWait` + `FLUSH(8)` + `gsl_device_send_swap_buffer_msg(swap_interval)` on `"GLscrn updater"` (`SCHED_FIFO` prio 25), and query/propagate `SCREEN_PROPERTY_SWAP_INTERVAL (0x2d)`.
 - **`adreno_wrapper.c`:** Wrap `eglCreatePbufferSurface` (sanitize `EGL_DONT_CARE (-1) -> 64` for QNX dEQP), `glGetString` (`QFD_FORCE_GLES2=1`), and `eglGetProcAddress` (return wrapped functions, and fall back to `android_elf_dlsym(g_dso_gles2 / g_dso_egl)` for core GLES2/3 and EGL 1.4 symbols because Android `V@127.0` `libEGL_adreno.so` lacks `EGL_KHR_get_all_proc_addresses`).
@@ -51,5 +51,5 @@ description: >-
 2. **Payload discovery (`adreno_wrapper.c`):** Checks `QFD_ADRENO_DIR`, then `dladdr()` self-directory (locates the 4 Android `.so` payloads alongside `libGLESv2.so.1` automatically), then `/ramdisk/adreno_v127` and `/opt/adreno_v127`.
 3. **Live validation order on HU:**
    - **dEQP sanity** (`--deqp-surface-width=256 --deqp-surface-height=256 --deqp-gl-config-name=rgba8888d24s8`): `info`, `prerequisite`, `depth_stencil_clear`, `flush_finish`, `buffer.write.basic`.
-   - **Synthetic perf:** `/ramdisk/qnx_gles2_bench` (0 GL errors).
-   - **Live games + screenshots:** WipEout Pure `.state3`, God of War `.state1`, Ape Escape with `QFD_DUMP_BMP=/tmp/shot.bmp` (or `/mnt/app/armle/usr/bin/screenshot`), saved as PNGs in `build/screenshots/`.
+   - **Synthetic perf & swapchain:** `qnx-freedreno-gles2-bench` (0 GL errors) and `qnx_swap_bench --driver adreno --mode stress`.
+   - **Live workloads + screenshots:** Verify windowed EGL clients with `QFD_DUMP_BMP=/tmp/shot.bmp` (or `/mnt/app/armle/usr/bin/screenshot`).

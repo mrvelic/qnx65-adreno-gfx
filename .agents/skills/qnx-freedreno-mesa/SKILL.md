@@ -20,7 +20,7 @@ description: >-
 - **Adreno 320 `TILE_4X4`, `QFD_UCHE_PAD`, and `fd3_tile_neon` invariants:** `TPL1` (`fd3_texture.c`, `fd3_emit.c`), `RB_MRT`, and `RB_COPY_DEST` (`fd3_gmem.c`) require **`4 * pitch_bytes`** and **`PITCHALIGN + 2`** when `tile_mode == TILE_4X4`, tight `align(h, 4)` height (`QFD_TTILE_TIGHT_H=1`), and consistent `fd3_pipe2swap(format)` across `emit_mrt`, `emit_gmem2mem_surf`, and `fd3_fast_clear.c` (never override tiled `WXYZ` formats with `WZYX`). `fd3_tile_neon.{c,h}` keeps `< 16` tiles, `1 bpp`, and edges in pure-integer scalar loops (zero lazy-VFP traps) and outlines 4bpp/2bpp 64B WC bursts (`QFD_NOINLINE`); verify regressions with `mesa-freedreno/test_tile4x4.c` under QEMU QNX 6.5 (26,460 cases).
 - **Assembler guard, lazy-VFP elimination, `glthread` & shader-cache invariants:**
   - `mesa-overlay/util/qnx_compat.h` is force-included globally via `-include`; keep its C declarations guarded by `#ifndef __ASSEMBLER__` so `.S` sources (`qnx_neon_mem.S`, `qnx_mesa_mem.S`) assemble cleanly. In `qnx_compat.c`, guard inline-asm `.fpu` switches with `#ifndef __ARM_NEON` so GCC 15 `d16–d31` allocation under `-mfpu=neon-vfpv4` assembles cleanly.
-  - **Lazy-VFP trap elimination (`-fno-tree-vectorize` + `qnx_mesa_mem.S`):** Live GoW `ra_prof` showed ~44% of Mesa CPU samples were `#UND` lazy-VFP traps on small `memset`/`memcpy` and auto-vectorized integer hot paths. `mesa-qnx-armv7.ini` passes `-fno-tree-vectorize`, cold float helpers are outlined (`ATTRIBUTE_NOINLINE`), and `qnx_mesa_mem.S` handles `< 256B` `memcpy`/`memmove` and `< 512B` `memset` with pure-integer 4B-aligned `ldmia`/`stmia` before tail-calling `__qfd_neon_*` (`qnx_neon_mem.S`).
+  - **Lazy-VFP trap elimination (`-fno-tree-vectorize` + `qnx_mesa_mem.S`):** Live MHI2Q sampling showed ~44% of Mesa CPU samples were `#UND` lazy-VFP traps on small `memset`/`memcpy` and auto-vectorized integer hot paths. `mesa-qnx-armv7.ini` passes `-fno-tree-vectorize`, cold float helpers are outlined (`ATTRIBUTE_NOINLINE`), and `qnx_mesa_mem.S` handles `< 256B` `memcpy`/`memmove` and `< 512B` `memset` with pure-integer 4B-aligned `ldmia`/`stmia` before tail-calling `__qfd_neon_*` (`qnx_neon_mem.S`).
   - **FAT32-safe on-disk shader cache (`13-qnx-shader-disk-cache.patch`):** Uses `DISK_CACHE_SINGLE_FILE` (`foz_db`, 2 append-only files, 64 MiB cap, 1 writer thread), extracts ELF32 `NT_GNU_BUILD_ID` via `dladdr()` → `PT_NOTE`, keeps `stored_keys` in heap RAM (no `MAP_SHARED` `index` on FAT32), tolerates `flock()` `ENOSYS`/`EINVAL` on `fs-dos.so`, honors `MESA_SHADER_CACHE_DIR` / `XDG_CACHE_HOME` / `QFD_CACHE_DIR`, and falls back to `"rb"` read-only hits when storage is RO.
   - **`QFD_GLTHREAD=1` + `QFD_TC=0` invariants:** (1) `PIPE_MAP_THREAD_SAFE` transfers invoked from `tid 1` must be `calloc`/`free`'d in **both** `fd_resource_transfer_map()` and `fd_resource_transfer_unmap()` (never `slab_free(&ctx->transfer_pool)` concurrently with `tid 20`); (2) QNX fast glapi dispatch (`_qfd_fast_Dispatch`/`_qfd_fast_Context`) must keep `glthread` (`tid 20`) TLS-only (`_mesa_glapi_set_glthread_{dispatch,context}`) and read TLS directly inside cold `_mesa_make_current()`, `st_api_make_current()`, and `st_destroy_context()` to prevent unbound-thread aliasing or teardown `SIGSEGV`; (3) call `_mesa_glthread_finish()` before `st_api_make_current()` in `MakeCurrent`, `DestroyContext`, and `ReleaseThread`.
   - `build-mesa-qnx.sh` flattens Meson 1.7 + binutils 2.47 thin `.a` archives (`!<thin>`) into standalone archives via `ar -M` before copying into `dist/mesa-freedreno/`.
@@ -31,14 +31,16 @@ description: >-
     readelf --dyn-syms -W dist/mesa-freedreno/libGLESv2.so.1 | rg " (__wrap_)?(memcpy|memset|memmove)\b"
     ```
 
-## 2. Non-Destructive HU Staging & Permanent Deploy
-- `/mnt/app/root/retroarch/ra.sh` hardcodes `LD_LIBRARY_PATH="$RA_DIR/lib:..."`, overriding caller `LD_LIBRARY_PATH`.
+## 2. Non-Destructive HU Staging & Packaging
 - **Stage before touching `/mnt/app`:**
-  1. Upload candidate `libGLESv2.so.1` (+ optional `libEGL.so.1`, `retroarch`, `ppsspp_libretro.so`, `qnx_gles2_bench`) into `/fs/sda0/mesa_new/`.
-  2. Create symlinks in `/ramdisk/mesa_new/` (`libGLESv2.so{,.1}`, `libEGL.so{,.1}`) — remember `/fs/sda0` is FAT32 and rejects symlinks.
-  3. Generate `/ramdisk/mesa_new/ra_test.sh` via `sed` on `/mnt/app/root/retroarch/ra.sh` prepending `/ramdisk/mesa_new:` to `LD_LIBRARY_PATH`.
-- **Verification order:** `dEQP-GLES2` (invoke `/fs/sda0/deqp/deqp/bin/deqp-gles2` directly — `run-deqp.sh` omits config flags — with `/ramdisk/...` containing unversioned `libEGL.so`/`libGLESv2.so` symlinks *before* `/fs/sda0/deqp/deqp/lib` and `/mnt/app/armle/lib` since `/mnt/app/root/retroarch/lib` only ships `.so.1`; pass `--deqp-surface-type=pbuffer --deqp-surface-width=256 --deqp-surface-height=256 --deqp-gl-config-name=rgba8888d24s8`; use `dEQP-GLES2.functional.fragment_ops.depth.*`, not `functional.depth.*` which matches 0 tests) → `qnx_gles2_bench` (0 GL errors) → live GoW `.state4`/`.state5` & WipEout `.state3` with hardware-scanout screenshots in `build/screenshots/`.
-- **Promote to `/mnt/app`:** Run `./tools/mmi-ops/mmi-ssh.sh deploy-mesa` (deploys both `libGLESv2.so.1` and sibling `libEGL.so.1`), plus `deploy-ra-sh` / `deploy-retroarch` / `deploy-ppsspp build/ppsspp_libretro.so` / `deploy-neon-mem`, remove `/fs/sda0/mesa_new` & `/ramdisk/mesa_new`, and smoke-test `/mnt/app/root/retroarch/ra.sh`. Use `RA_GL_LIB_DIR` in `$RA_MEDIA/config/ra_env.sh` or `/tmp/ra_env.sh` to A/B-select an alternate GLES/EGL directory (e.g. Android `V@127.0` shim) ahead of Mesa without overwriting `/mnt/app/root/retroarch/lib`.
+  1. Upload candidate `dist/mesa-freedreno/{libGLESv2.so.1,libEGL.so.1,qnx-freedreno-gles2-bench}` (and optional `dist/benchmarks/qnx_swap_bench` or `build/mesa-freedreno/qfd_egl_selftest`) into `/fs/sda0/mesa_new/`.
+  2. Create symlinks in `/ramdisk/mesa_new/` (`libGLESv2.so{,.1}`, `libEGL.so{,.1}`) — `/fs/sda0` is FAT32 and rejects symlinks, and `/ramdisk` has only ~20 MB total.
+  3. Prepend `/ramdisk/mesa_new:` to `LD_LIBRARY_PATH` ahead of stock `/mnt/app/eso/lib` and `/mnt/app/armle/lib` when launching the target client or benchmark.
+- **Verification order:**
+  1. `dEQP-GLES2` / `dEQP-GLES3` (invoke `deqp-gles2` directly with `/ramdisk/mesa_new` containing unversioned `libEGL.so`/`libGLESv2.so` symlinks *before* stock libs; pass `--deqp-surface-type=pbuffer --deqp-surface-width=256 --deqp-surface-height=256 --deqp-gl-config-name=rgba8888d24s8`; use `dEQP-GLES2.functional.fragment_ops.depth.*`, not `functional.depth.*` which matches 0 tests).
+  2. `qnx-freedreno-gles2-bench` (0 GL errors) and `qfd_egl_selftest` (3-buffer swap + FBO/depth blit + TLS isolation).
+  3. `qnx_swap_bench` (`--mode sweep` / `--mode stress`) and target GLES applications with hardware-scanout screenshots.
+- **Package for downstream consumers:** Run `make package` to generate `dist/qnx-adreno-gfx-mesa-<rev>.tar.gz` (stripped `lib/`, unstripped `.debug` `symbols/`, `bin/qnx-freedreno-gles2-bench`, `include/{EGL,GLES2,GLES3,KHR}`, `MESA_COMMIT`, `SHA256SUMS`), and remove temporary `/fs/sda0/mesa_new` & `/ramdisk/mesa_new` staging dirs when done.
 
 ## 3. Key Runtime A/B Env Toggles (`libGLESv2.so.1`)
 | Env Var | Default | Purpose |
@@ -51,24 +53,20 @@ description: >-
 | `QFD_FAST_TEX_SUBDATA` | `1` | Direct BO map + NEON copy fast path for idle linear 2D `fd_texture_subdata()` |
 | `QFD_V127_HW_REGS` | `1` | 6 A320 mode/cache regs (`0x0e43`, `0x0f03`, `0x0ee0`, `0x0ea6`, `L0MODE=1`, `MAXTHRESHOLD=8`) + dynamic `FOUR_QUADS`/`TWO_QUADS` |
 | `QFD_POSTDRAW_HLSQ_CLEAR` | `1` | Clear `HLSQ_CONTROL_0_REG` `SPSHADERRESTART \| SPCONSTFULLUPDATE` post-draw |
-| `QFD_SKIP_2BIN_PASS` | `1` | Skip `batch->binning` + `draw_patches` on `<= 2` tiles (`480×272` PSP FBOs) |
+| `QFD_SKIP_2BIN_PASS` | `1` | Skip `batch->binning` + `draw_patches` on `<= 2` tiles (`480×272` FBOs) |
 | `QFD_SKIP_TILE_WFI` | `1` | Skip redundant per-tile `HLSQ_FLUSH` / `fd_wfi()` |
 | `QFD_A3XX_FP16` | `1` | A320 `mediump` → FP16 ALU + FS output lowering |
 | `QFD_TTILE` | `1` | Adreno 320 `TILE_4X4` textures/FBOs + NEON CPU swizzler (`0` disables) |
 | `QFD_UCHE_PAD` | `1` | 128B-step stride padding breaking 2048B UCHE/DRAM-bank conflicts (`0` disables; `>= 2` includes mipmapped textures) |
 | `QFD_TTILE_TIGHT_H` | `1` | Tight `align(h, 4)` tiled slice height avoiding PoT VRAM bloat (`0` restores PoT height) |
+| `QFD_BO_SLAB` | `1` | 1 MiB GSL-backed slab suballocator for small BOs (`<= QFD_BO_SLAB_MAX`, default 128 KiB; `0` disables) |
 | `QFD_BO_ALIGN_PROMOTE` | `0` | Opt-in only (keep `0` default: `> 4 KiB` alignment triggers QNX GSLKernel `/dev/mem` `SEGV_MAPERR`) |
 | `QFD_CHIP_ID` | `0x03020002` | Avoids false-positive `is_a3xx_p0()` dummy draws from GSL `0x03020000` |
-| `QFD_WC_REMAP` | `0` (`1` in `ra.sh`) | `0x441` Write-Combining BO/ringbuffer alias (verified 58/58 dEQP; enabled by default in `pkg/ra.sh`) |
+| `QFD_WC_REMAP` | `1` | `0x441` Write-Combining BO/ringbuffer alias (auto-falls back if unprivileged; `0` disables; `QFD_WC_DEBUG=1` logs remap status) |
 | `QFD_*_CPU` (`RENDER`/`GLTHREAD`/`SUBQ`/`SWAP`) | `-1` | Opt-in CPU pinning (keep `-1` default to avoid QNX `RUNMASK` inheritance) |
 | `QFD_BATCH_FENCE_LAZY` | `0` | Opt-in lazy per-batch `fd_pipe_fence_create` on A3xx |
 
-## 4. `ra_prof` Profiling & Interpretation
-- `ra_prof` takes **positional args** `ra_prof <pid> <seconds> [hz] [tid]` (no `-p`/`-d`/`-o` flags). Capture using `/tmp/retroarch.lock` for the exact PID: `/fs/sda0/mesa_new/ra_prof "$(cat /tmp/retroarch.lock)" 12 200 > /tmp/trace.prof`.
-- Symbolize locally with `build/qnx-freedreno/mesa-static/libGLESv2.so.1.debug` and `tools/qnx-profiler/symbols`:
-  ```sh
-  python3 tools/qnx-profiler/ra_prof_report.py build/profiles/<trace>.prof \
-    build/qnx-freedreno/mesa-static/libGLESv2.so.1.debug tools/qnx-profiler/symbols
-  ```
-- Refresh unstripped `tools/qnx-profiler/symbols/{ppsspp_libretro.so,retroarch,libGLESv2.so.1}` after every rebuild before symbolizing. On FAT32 `/fs/sda0`, 1970 mtimes clamp to `Jan 01 1980`, so pick the newest RetroArch log by filename (`ls /fs/sda0/retroarch/logs/retroarch__*.log | sort | tail -n 1`), not `ls -t`.
+## 4. Profiling & Symbolization Notes
+- Unstripped ELF symbols matching deployed basenames (`libGLESv2.so.1`, `libEGL.so.1`) are automatically mirrored to `dist/symbols/` alongside `dist/mesa-freedreno/*.debug` on every `make mesa` build for off-target profiler symbolization (`addr2line` / sampling profilers keyed by on-target basename).
+- On FAT32 `/fs/sda0`, 1970 mtimes clamp to `Jan 01 1980`, so sort captured logs/traces by filename rather than `ls -t`.
 - Inspect per-thread QNX state (`RUN`/`RDY`/`COND`/`REPLY`) alongside exact instruction offsets to separate GPU saturation (`submit_queue` `REPLY`), `glthread` CPU saturation, and sticky `#UND` lazy-VFP traps (all samples landing on the 1st NEON instruction `vld1.8`/`vdup.8` with `0` on the loop body indicates sticky `#UND` traps in `st.ip`, not true copy bandwidth).

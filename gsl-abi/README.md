@@ -31,16 +31,17 @@ only layouts and prototypes supported by local binary evidence.
 - The simple `gsl_command_issueib` input contract is not declared. The GLES
   driver uses the better-confirmed `gsl_command_issueib_sync` path.
 
-The current evidence report is
-`docs/retroarch-qnx/re/gsl-port-boundary.md` (legacy: `docs/legacy/mu1316-gsl-port-boundary-20260908.md`). The next hardware step is a
-non-submitting loader/open/getinfo probe:
+The clean-room GSL transport and kernel disassembly notes live in
+[`docs/stock-re-src/libgsl_user.c`](../docs/stock-re-src/libgsl_user.c) and
+[`docs/stock-re-src/gsl_kernel_key_paths.c`](../docs/stock-re-src/gsl_kernel_key_paths.c).
+Build and run the non-submitting loader/open/getinfo probe:
 
 ```sh
 make gsl-abi
 ./gsl-abi/run-probe.sh
 ```
 
-The runner refuses to start while RetroArch is active. The probe performs no
+The runner refuses to start if an existing GSL/RetroArch client is active. The probe performs no
 context creation, allocation, cache operation, or IB submission. A separate
 allocate/cache round-trip can follow after this ABI check. Command submission
 must wait for a known-safe A320 packet stream and watchdog/recovery plan.

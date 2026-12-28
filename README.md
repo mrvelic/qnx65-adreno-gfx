@@ -79,7 +79,7 @@ make package
 Prepend the chosen driver directory to `LD_LIBRARY_PATH` ahead of stock `/mnt/app/eso/lib` and `/mnt/app/armle/lib`:
 
 - **Mesa Freedreno A3xx:**
-  - `export QFD_WC_REMAP=1` — enables Write-Combining (`0x441`) BO alias (recommended on QNX 6.5).
+  - Write-Combining (`0x441`) BO aliasing (`QFD_WC_REMAP=1`) and the 1 MiB small-BO slab suballocator (`QFD_BO_SLAB=1`) are enabled by default (set `QFD_WC_REMAP=0` to fall back to `PROT_NOCACHE`, or `QFD_WC_DEBUG=1` to log WC remap diagnostics).
   - `export MESA_SHADER_CACHE_DIR=/path/to/writable/cache` (or `QFD_CACHE_DIR=...`) — enables the FAT32-safe `foz_db` on-disk shader cache.
   - See [mesa-freedreno/README.md](mesa-freedreno/README.md) and `.agents/skills/qnx-freedreno-mesa/SKILL.md` for all `QFD_*` runtime knobs.
 - **Android `V@127.0` Shim:**

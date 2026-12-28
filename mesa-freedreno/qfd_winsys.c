@@ -71,7 +71,7 @@ static int qfd_env_nonzero(const char *name)
 static void qfd_wc_init_once(void)
 {
    const char *env;
-   unsigned int special = 0;
+   unsigned int special = QFD_WC_DEFAULT_SPECIAL;
    unsigned int upte_rw = 0;
    unsigned int upte_ro = 0;
    unsigned int mask_nc = 0;
@@ -98,7 +98,9 @@ static void qfd_wc_init_once(void)
       parsed = strtoul(env, &end, 0);
       if (errno == 0 && end != env && *end == '\0')
       {
-         if (parsed == 1ul)
+         if (parsed == 0ul)
+            special = 0u;
+         else if (parsed == 1ul)
             special = QFD_WC_DEFAULT_SPECIAL;
          else if (parsed > 1ul && parsed <= (unsigned long)UINT_MAX)
             special = (unsigned int)parsed;
@@ -123,7 +125,7 @@ static void qfd_wc_init_once(void)
    g_wc_special = special;
    __atomic_store_n(&g_wc_inited, 2, __ATOMIC_RELEASE);
 
-   if (special != 0u || qfd_env_nonzero("QFD_PERF") ||
+   if (qfd_env_nonzero("QFD_WC_DEBUG") || qfd_env_nonzero("QFD_PERF") ||
        qfd_env_nonzero("QFD_PERF_STATS"))
    {
       fprintf(stderr,
@@ -213,11 +215,15 @@ static void qfd_bo_try_wc_remap(qfd_bo_t *bo)
    {
       if (bo->wc_ptr != NULL)
       {
-         fprintf(stderr,
-                 "qfd_wc: upte_rw=0x%x mask_nc=0x%x special=0x%x "
-                 "paddr=0x%llx contig=%zu/%zu -> OK\n",
-                 g_wc_upte_rw, g_wc_mask_nc, special,
-                 (unsigned long long)paddr, contig_len, map_size);
+         if (qfd_env_nonzero("QFD_WC_DEBUG") || qfd_env_nonzero("QFD_PERF") ||
+             qfd_env_nonzero("QFD_PERF_STATS"))
+         {
+            fprintf(stderr,
+                    "qfd_wc: upte_rw=0x%x mask_nc=0x%x special=0x%x "
+                    "paddr=0x%llx contig=%zu/%zu -> OK\n",
+                    g_wc_upte_rw, g_wc_mask_nc, special,
+                    (unsigned long long)paddr, contig_len, map_size);
+         }
       }
       else
       {

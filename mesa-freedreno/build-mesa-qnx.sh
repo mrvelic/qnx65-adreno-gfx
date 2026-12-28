@@ -213,7 +213,7 @@ docker run --rm --platform=linux/amd64 "${DOCKER_USER_ARGS[@]}" \
    ln -sf libGLESv2.so.1 "$ARTIFACTS_C/libGLESv2.so"
    ln -sf libEGL.so.1 "$ARTIFACTS_C/libEGL.so"
 
-   # Keep unstripped copies for off-target profiling (ra_prof_report.py keys by basename).
+   # Keep unstripped copies for off-target profiling (keyed by on-target basename).
    cp "$ARTIFACTS_C/libGLESv2.so.1.debug" "$SYMBOLS_C/libGLESv2.so.1"
    cp "$ARTIFACTS_C/libEGL.so.1.debug" "$SYMBOLS_C/libEGL.so.1"
 
