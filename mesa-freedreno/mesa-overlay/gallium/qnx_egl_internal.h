@@ -578,6 +578,8 @@ struct qnx_egl_surface {
    int last_posted_idx;
    int updater_sleeping;
    int main_sleeping;
+   unsigned swap_count;
+   int resize_needed;
 };
 
 struct qnx_egl_context {
@@ -646,6 +648,13 @@ QNX_EGL_HIDDEN void set_error(EGLint err);
 QNX_EGL_HIDDEN int qnx_msaa_enabled(void);
 QNX_EGL_HIDDEN int qnx_egl_trace_enabled(void);
 QNX_EGL_HIDDEN const struct qnx_egl_config *qnx_lookup_config(EGLConfig cfg);
+static inline int
+qnx_async_pipeline_enabled(void)
+{
+   const char *env = getenv("QFD_ASYNC_PIPELINE");
+   return (!env || strcmp(env, "0") != 0) ? 1 : 0;
+}
+
 static inline int
 qnx_is_valid_config(EGLConfig cfg)
 {

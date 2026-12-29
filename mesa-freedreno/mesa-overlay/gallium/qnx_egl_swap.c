@@ -11,6 +11,19 @@ qnx_pick_next_buf(struct qnx_egl_surface *surf, unsigned cur_idx)
    qnx_screen_buffer_t front_buf = NULL;
    int have_renders = 0;
 
+   /* Fast 0-IPC steady-state pick for 3-buffer async pipelined surfaces:
+    * called only when swap_in_progress == 0, so last_posted_idx is the exact
+    * active scanout buffer and cur_idx is about to be DEFER(4)-posted. The
+    * third buffer is uniquely idle and avoids 2 synchronous Screen IPCs/frame. */
+   if (qnx_async_pipeline_enabled() && surf->swap_thread_started &&
+       surf->buf_count == 3 && surf->last_posted_idx >= 0 &&
+       (unsigned)surf->last_posted_idx < 3u &&
+       (unsigned)surf->last_posted_idx != cur_idx) {
+      unsigned third = 3u - cur_idx - (unsigned)surf->last_posted_idx;
+      if (third < 3u && !surf->buf_pending[third])
+         return third;
+   }
+
    if (dpy->screen.get_window_pv && surf->native_win) {
       (void)dpy->screen.get_window_pv(surf->native_win,
                                       QNX_SCREEN_PROPERTY_FRONT_BUFFER,
@@ -404,6 +417,24 @@ qnx_egl_SwapBuffers(EGLDisplay dpy_in, EGLSurface surface)
        * the actual scanout buffer (DEFER overwrites win[0xf] with idx), and
        * swap_mtx is not held across Screen IPCs. */
       next_idx = qnx_pick_next_buf(surf, idx);
+
+      /* In 3-buffer async pipelined mode, probe BUFFER_SIZE periodically while
+       * swap_in_progress == 0 (safe against FLUSH(8)) so genuine resizes are
+       * detected without adding a synchronous Screen IPC to every frame. */
+      surf->swap_count++;
+      if (qnx_async_pipeline_enabled() && surf->buf_count >= 3 &&
+          (surf->swap_count & 31u) == 0u && dpy->screen.get_window_iv &&
+          surf->native_win) {
+         int bsize[2] = {0, 0};
+         if (dpy->screen.get_window_iv(surf->native_win,
+                                       QNX_SCREEN_PROPERTY_BUFFER_SIZE,
+                                       bsize) == 0 &&
+             bsize[0] > 0 && bsize[1] > 0 &&
+             ((unsigned)bsize[0] != surf->width ||
+              (unsigned)bsize[1] != surf->height)) {
+            surf->resize_needed = 1;
+         }
+      }
 
       /* D1: stage DEFER (flag 4) on the GL thread; libscreen returns 309
        * (0x135) on deferred success without sending the IPC yet. */

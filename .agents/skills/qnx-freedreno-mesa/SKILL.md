@@ -56,6 +56,9 @@ description: >-
 | `QFD_SKIP_2BIN_PASS` | `1` | Skip `batch->binning` + `draw_patches` on `<= 2` tiles (`480×272` FBOs) |
 | `QFD_SKIP_TILE_WFI` | `1` | Skip redundant per-tile `HLSQ_FLUSH` / `fd_wfi()` |
 | `QFD_A3XX_FP16` | `1` | A320 `mediump` → FP16 ALU + FS output lowering |
+| `QFD_A3XX_FP16_IN` | `1` | Lower `mediump` FS varyings (`nir_var_shader_in`) to FP16 on A3xx (`0` disables) |
+| `QFD_A3XX_FP16_TEX` | `2` | A3xx 16-bit texture lowering via `nir_opt_16bit_tex_image` (`2` = `sam.f16` dest + 16-bit tex srcs/projector, `1` = dest only, `0` = off) |
+| `QFD_ASYNC_PIPELINE` | `1` | Non-blocking 3-buffer EGL swapchain validation + 0-IPC `qnx_pick_next_buf()` (`0` restores synchronous per-frame wait/resize probe) |
 | `QFD_TTILE` | `1` | Adreno 320 `TILE_4X4` textures/FBOs + NEON CPU swizzler (`0` disables) |
 | `QFD_UCHE_PAD` | `1` | 128B-step stride padding breaking 2048B UCHE/DRAM-bank conflicts (`0` disables; `>= 2` includes mipmapped textures) |
 | `QFD_TTILE_TIGHT_H` | `1` | Tight `align(h, 4)` tiled slice height avoiding PoT VRAM bloat (`0` restores PoT height) |

@@ -279,15 +279,37 @@ qnx_surface_validate(struct st_context *st,
 
    if (!surf->is_pbuffer && !surf->is_pixmap && surf->native_win) {
       if (surf->swap_thread_started) {
-         pthread_mutex_lock(&surf->swap_mtx);
-         while (surf->swap_in_progress) {
-            surf->main_sleeping++;
-            pthread_cond_wait(&surf->swap_cond, &surf->swap_mtx);
-            surf->main_sleeping--;
+         if (qnx_async_pipeline_enabled() && surf->buf_count >= 3 &&
+             !surf->resize_needed) {
+            /* True 1-frame-in-flight CPU/GPU pipelining for 3-buffer windows:
+             * qnx_egl_SwapBuffers() already selected cur_idx as a free,
+             * non-front, non-pending buffer while GLscrn updater finishes
+             * Frame N-1's fence + FLUSH(8). Only wait if cur_idx itself is
+             * still pending, and never issue libscreen IPCs concurrently with
+             * FLUSH(8); resize checks run safely inside qnx_egl_SwapBuffers()
+             * while swap_in_progress == 0. */
+            unsigned idx = surf->cur_idx < surf->buf_count ? surf->cur_idx : 0;
+            pthread_mutex_lock(&surf->swap_mtx);
+            while (surf->buf_pending[idx]) {
+               surf->main_sleeping++;
+               pthread_cond_wait(&surf->swap_cond, &surf->swap_mtx);
+               surf->main_sleeping--;
+            }
+            pthread_mutex_unlock(&surf->swap_mtx);
+         } else {
+            pthread_mutex_lock(&surf->swap_mtx);
+            while (surf->swap_in_progress) {
+               surf->main_sleeping++;
+               pthread_cond_wait(&surf->swap_cond, &surf->swap_mtx);
+               surf->main_sleeping--;
+            }
+            pthread_mutex_unlock(&surf->swap_mtx);
+            surf->resize_needed = 0;
+            qnx_surface_check_resize(surf);
          }
-         pthread_mutex_unlock(&surf->swap_mtx);
+      } else {
+         qnx_surface_check_resize(surf);
       }
-      qnx_surface_check_resize(surf);
    }
 
    for (unsigned i = 0; i < count; i++) {

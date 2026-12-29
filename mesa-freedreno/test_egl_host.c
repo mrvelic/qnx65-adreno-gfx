@@ -2078,7 +2078,10 @@ test_window_surface_scaled_no_resize_churn(void)
       pipe_resource_reference(&out[1], NULL);
    }
 
-   CHECK_EQ_INT(win.queried_buffer_size, 20);
+   /* Under default 3-buffer async pipelining (QFD_ASYNC_PIPELINE=1),
+    * validate() skips redundant per-frame BUFFER_SIZE IPCs; the 10 explicit
+    * qnx_surface_check_resize() calls account for all 10 queries. */
+   CHECK_EQ_INT(win.queried_buffer_size, 10);
    CHECK_EQ_INT(win.queried_window_size, 0);
    CHECK_EQ_INT(win.queried_render_buffers, 0);
    CHECK_EQ_INT(win.queried_render_buffer_count, 0);
@@ -2143,6 +2146,103 @@ test_window_surface_scaled_no_resize_churn(void)
    puts("  [PASS] test_window_surface_scaled_no_resize_churn");
 }
 
+/* -------------------------------------------------------------------------- */
+/* Test 10: 3-buffer async pipelined validate() does not block on updater     */
+/* -------------------------------------------------------------------------- */
+
+static void
+test_window_surface_async_pipeline_validate(void)
+{
+   unsetenv("QFD_SYNC_SWAP");
+   unsetenv("QFD_GLTHREAD");
+   unsetenv("QFD_ASYNC_PIPELINE");
+   EGLDisplay dpy = init_test_display();
+
+   const EGLint cfg_attrs[] = { EGL_CONFIG_ID, 1, EGL_NONE };
+   EGLConfig cfg = NULL;
+   EGLint ncfg = 0;
+   CHECK_EQ_INT(eglChooseConfig(dpy, cfg_attrs, &cfg, 1, &ncfg), EGL_TRUE);
+   CHECK_EQ_INT(ncfg, 1);
+
+   EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, NULL);
+   CHECK(ctx != EGL_NO_CONTEXT);
+
+   uint8_t dummy_px[256] = {0};
+   struct mock_screen_buf bufs_1024[3];
+   struct mock_screen_buf bufs_640[3];
+   init_mock_rgba_bufs(bufs_1024, 3, 1024, 480, 4096, dummy_px);
+   init_mock_rgba_bufs(bufs_640, 3, 640, 360, 2560, dummy_px);
+
+   struct mock_screen_window win = {
+      .magic = MOCK_WIN_MAGIC,
+      .buffer_size = { 1024, 480 },
+      .window_size = { 1024, 480 },
+      .buf_count = 3,
+      .bufs = { &bufs_1024[0], &bufs_1024[1], &bufs_1024[2] },
+      .swap_interval = 0,
+   };
+
+   EGLSurface egl_surf =
+      eglCreateWindowSurface(dpy, cfg, (EGLNativeWindowType)&win, NULL);
+   CHECK(egl_surf != EGL_NO_SURFACE);
+   struct qnx_egl_surface *surf = (struct qnx_egl_surface *)egl_surf;
+   CHECK_EQ_INT(eglMakeCurrent(dpy, egl_surf, egl_surf, ctx), EGL_TRUE);
+
+   /* Simulate async updater actively running FLUSH(8) on buf 0 while Frame N+1
+    * validates idle buf 1. Must NOT block on swap_in_progress and must NOT
+    * issue any Screen IPC concurrently with FLUSH(8). */
+   CHECK_EQ_INT(surf->swap_thread_started, 1);
+   surf->swap_in_progress = 1;
+   surf->buf_pending[0] = 1;
+   surf->buf_pending[1] = 0;
+   surf->cur_idx = 1;
+
+   win.queried_buffer_size = 0;
+   win.queried_window_size = 0;
+   const enum st_attachment_type statts[1] = { ST_ATTACHMENT_BACK_LEFT };
+   struct pipe_resource *out[1] = { NULL };
+   CHECK(surf->base.validate(g_cur_ctx ? g_cur_ctx->st : NULL,
+                             &surf->base, statts, 1, out, NULL));
+   CHECK_EQ_PTR(out[0], surf->color_rscs[1]);
+   CHECK_EQ_INT(win.queried_buffer_size, 0);
+   CHECK_EQ_INT(win.queried_window_size, 0);
+   pipe_resource_reference(&out[0], NULL);
+
+   /* Once resize_needed is flagged and swap_in_progress clears, validate()
+    * drains and applies the deferred resize cleanly. */
+   surf->swap_in_progress = 0;
+   surf->buf_pending[0] = 0;
+   surf->resize_needed = 1;
+   win.buffer_size[0] = 640;
+   win.buffer_size[1] = 360;
+   for (int i = 0; i < 3; i++)
+      win.bufs[i] = &bufs_640[i];
+
+   CHECK(surf->base.validate(g_cur_ctx ? g_cur_ctx->st : NULL,
+                             &surf->base, statts, 1, out, NULL));
+   CHECK_EQ_INT(surf->resize_needed, 0);
+   CHECK_EQ_INT(surf->width, 640);
+   CHECK_EQ_INT(surf->height, 360);
+   CHECK_EQ_INT(win.queried_buffer_size, 1);
+   pipe_resource_reference(&out[0], NULL);
+
+   /* With QFD_ASYNC_PIPELINE=0, validate() falls back to per-frame resize probe. */
+   setenv("QFD_ASYNC_PIPELINE", "0", 1);
+   CHECK(surf->base.validate(g_cur_ctx ? g_cur_ctx->st : NULL,
+                             &surf->base, statts, 1, out, NULL));
+   CHECK_EQ_INT(win.queried_buffer_size, 2);
+   pipe_resource_reference(&out[0], NULL);
+   unsetenv("QFD_ASYNC_PIPELINE");
+
+   CHECK_EQ_INT(eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                               EGL_NO_CONTEXT), EGL_TRUE);
+   CHECK_EQ_INT(eglDestroySurface(dpy, egl_surf), EGL_TRUE);
+   CHECK_EQ_INT(eglDestroyContext(dpy, ctx), EGL_TRUE);
+   CHECK_EQ_INT(g_bo_live, 0);
+   teardown_test_display(dpy);
+   puts("  [PASS] test_window_surface_async_pipeline_validate");
+}
+
 int
 main(void)
 {
@@ -2156,6 +2256,7 @@ main(void)
    test_get_proc_address();
    test_bind_api_tls_isolation();
    test_window_surface_scaled_no_resize_churn();
+   test_window_surface_async_pipeline_validate();
    puts("test_egl_host: ALL PASS");
    return g_failures ? 1 : 0;
 }

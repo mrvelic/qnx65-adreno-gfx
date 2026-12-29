@@ -1,0 +1,70 @@
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index 9744fc46c09..a64e9df8a33 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -1042,6 +1042,21 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
+    } else if (compiler->gen == 3 && s->info.stage == MESA_SHADER_FRAGMENT &&
+               compiler->nir_options.support_16bit_alu &&
+               !(ir3_shader_debug & IR3_DBG_NOFP16)) {
++      static int a3xx_fp16_in = -1;
++      if (unlikely(a3xx_fp16_in < 0)) {
++         const char *env = getenv("QFD_A3XX_FP16_IN");
++         a3xx_fp16_in = (!env || strcmp(env, "0") != 0) ? 1 : 0;
++      }
++      if (a3xx_fp16_in) {
++         uint64_t mediump_varyings = s->info.linear_varyings |
++            s->info.perspective_varyings;
++
++         if (mediump_varyings) {
++            NIR_PASS(_, s, nir_lower_mediump_io, nir_var_shader_in,
++                     mediump_varyings, false);
++         }
++      }
++
+       /* Lower mediump FS outputs to 16-bit so fd3_program sets
+        * SP_FS_MRT_REG_HALF_PRECISION and avoids redundant f2f32 tail covs. */
+       NIR_PASS(_, s, nir_lower_mediump_io, nir_var_shader_out, 0, false);
+@@ -1679,15 +1694,30 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
+    bool more_late_algebraic = true;
+    while (more_late_algebraic) {
+       more_late_algebraic = OPT(s, nir_opt_algebraic_late);
+-      if (!more_late_algebraic && so->compiler->gen >= 5) {
++      static int a3xx_fp16_tex = -1;
++      if (unlikely(a3xx_fp16_tex < 0)) {
++         const char *env = getenv("QFD_A3XX_FP16_TEX");
++         a3xx_fp16_tex = (env && *env) ? atoi(env) : 2;
++      }
++      bool run_16bit_tex =
++         (so->compiler->gen >= 5) ||
++         (so->compiler->gen == 3 &&
++          so->compiler->nir_options.support_16bit_alu &&
++          a3xx_fp16_tex > 0 &&
++          !(ir3_shader_debug & IR3_DBG_NOFP16));
++      if (!more_late_algebraic && run_16bit_tex) {
+          /* Lowers texture operations that have only f2f16 or u2u16 called on
+           * them to have a 16-bit destination.  Also, lower 16-bit texture
+           * coordinates that had been upconverted to 32-bits just for the
+-          * sampler to just be 16-bit texture sources.
++          * sampler to just be 16-bit texture sources (gen >= 5, or
++          * QFD_A3XX_FP16_TEX>=2 on a3xx).  Include nir_tex_src_projector so
++          * a3xx sam.p keeps coord and projector precision consistent.
+           */
++         bool opt_tex_srcs = (so->compiler->gen >= 5) || (a3xx_fp16_tex >= 2);
+          struct nir_opt_tex_srcs_options opt_srcs_options = {
+             .sampler_dims = ~0,
+             .src_types = (1 << nir_tex_src_coord) |
++                         (1 << nir_tex_src_projector) |
+                          (1 << nir_tex_src_lod) |
+                          (1 << nir_tex_src_bias) |
+                          (1 << nir_tex_src_offset) |
+@@ -1704,8 +1734,8 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
+             .opt_image_dest_types = so->compiler->gen >= 6 ?
+                                         nir_type_float | nir_type_uint | nir_type_int : 0,
+             .opt_image_store_data = so->compiler->gen >= 6,
+-            .opt_srcs_options_count = 1,
+-            .opt_srcs_options = &opt_srcs_options,
++            .opt_srcs_options_count = opt_tex_srcs ? 1 : 0,
++            .opt_srcs_options = opt_tex_srcs ? &opt_srcs_options : NULL,
+          };
+          OPT(s, nir_opt_16bit_tex_image, &opt_16bit_options);
+       }
