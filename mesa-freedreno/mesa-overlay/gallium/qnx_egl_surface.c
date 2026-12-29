@@ -158,7 +158,11 @@ qnx_surface_check_resize(struct qnx_egl_surface *surf)
 
    dpy = surf->dpy;
    if (qnx_screen_retry_get_window_iv(&dpy->screen, surf->native_win,
-                                      QNX_SCREEN_PROPERTY_SIZE, wsize) != 0) {
+                                      QNX_SCREEN_PROPERTY_BUFFER_SIZE,
+                                      wsize) != 0 &&
+       qnx_screen_retry_get_window_iv(&dpy->screen, surf->native_win,
+                                      QNX_SCREEN_PROPERTY_SIZE,
+                                      wsize) != 0) {
       return;
    }
    if (wsize[0] <= 0 || wsize[1] <= 0)

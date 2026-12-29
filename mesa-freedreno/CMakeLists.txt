@@ -30,6 +30,7 @@ if(QFD_BUILD_HOST_TESTS)
     test_egl_host.c
     mesa-overlay/gallium/qnx_egl.c
     mesa-overlay/gallium/qnx_egl_screen.c
+    mesa-overlay/gallium/qnx_egl_surface.c
     mesa-overlay/gallium/qnx_egl_image.c
     mesa-overlay/gallium/qnx_egl_sync.c
     mesa-overlay/gallium/qnx_egl_context.c

@@ -131,6 +131,9 @@ enum pipe_texture_target {
 #define PIPE_BIND_SAMPLER_VIEW  (1u << 3)
 #define PIPE_BIND_LINEAR        (1u << 21)
 #define PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE (1u << 1)
+#define PIPE_MAP_READ           (1u << 0)
+#define PIPE_MASK_RGBA          0xfu
+#define PIPE_TEX_FILTER_NEAREST 0u
 
 enum st_attachment_type {
    ST_ATTACHMENT_FRONT_LEFT = 0,
@@ -202,10 +205,29 @@ struct pipe_resource {
    struct pipe_resource *next;
 };
 
+struct pipe_box {
+   int x, y, z, width, height, depth;
+};
+
+struct pipe_blit_info {
+   struct {
+      struct pipe_resource *resource;
+      enum pipe_format format;
+      struct pipe_box box;
+   } dst, src;
+   unsigned mask;
+   unsigned filter;
+};
+
+struct pipe_transfer {
+   unsigned stride;
+};
+
 struct pipe_context {
    struct pipe_screen *screen;
    void (*flush_resource)(struct pipe_context *ctx, struct pipe_resource *rsc);
    void (*invalidate_resource)(struct pipe_context *ctx, struct pipe_resource *rsc);
+   void (*blit)(struct pipe_context *ctx, const struct pipe_blit_info *info);
 };
 
 struct pipe_screen {
@@ -346,6 +368,23 @@ util_format_has_alpha(enum pipe_format fmt)
           fmt == PIPE_FORMAT_B5G5R5A1_UNORM;
 }
 
+static inline unsigned
+util_format_get_blocksize(enum pipe_format fmt)
+{
+   switch (fmt) {
+   case PIPE_FORMAT_B5G6R5_UNORM:
+   case PIPE_FORMAT_B5G5R5A1_UNORM:
+   case PIPE_FORMAT_B5G5R5X1_UNORM:
+   case PIPE_FORMAT_Z16_UNORM:
+   case PIPE_FORMAT_R8G8_UNORM:
+      return 2u;
+   case PIPE_FORMAT_R8_UNORM:
+      return 1u;
+   default:
+      return 4u;
+   }
+}
+
 static inline int32_t
 p_atomic_inc_return(int32_t *v)
 {
@@ -378,6 +417,21 @@ extern void _mesa_glapi_set_dispatch(void *ptr);
 extern void *_mesa_glapi_get_proc_address(const char *name);
 extern uint32_t fd_bo_handle(struct fd_bo *bo);
 extern void fd_bo_del(struct fd_bo *bo);
+extern void util_format_translate(enum pipe_format dst_format, void *dst,
+                                  unsigned dst_stride, unsigned dst_x,
+                                  unsigned dst_y, enum pipe_format src_format,
+                                  const void *src, unsigned src_stride,
+                                  unsigned src_x, unsigned src_y,
+                                  unsigned width, unsigned height);
+extern void *pipe_texture_map(struct pipe_context *pipe,
+                              struct pipe_resource *resource,
+                              unsigned level, unsigned layer, unsigned access,
+                              unsigned x, unsigned y, unsigned w, unsigned h,
+                              struct pipe_transfer **transfer);
+extern void pipe_texture_unmap(struct pipe_context *pipe,
+                               struct pipe_transfer *transfer);
+extern void st_api_destroy_drawable(struct pipe_frontend_drawable *drawable);
+extern void st_context_invalidate_state(struct st_context *st, unsigned flags);
 
 #endif /* QFD_HOST_TEST */
 

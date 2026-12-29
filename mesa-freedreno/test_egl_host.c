@@ -1,15 +1,16 @@
 /*
  * test_egl_host.c — Standalone host unit test suite for Phase A QNX EGL shim.
  *
- * Compiles with -DQFD_HOST_TEST against the 6 frozen Phase A units:
- *   qnx_egl.c, qnx_egl_screen.c, qnx_egl_image.c, qnx_egl_sync.c,
- *   qnx_egl_context.c, qnx_egl_stub.c
+ * Compiles with -DQFD_HOST_TEST against the Phase A + surface units:
+ *   qnx_egl.c, qnx_egl_screen.c, qnx_egl_surface.c, qnx_egl_image.c,
+ *   qnx_egl_sync.c, qnx_egl_context.c, qnx_egl_stub.c
  *
  * Exercises display refcounting & concurrency, 27-entry EGLConfig matrix &
  * EGL 1.4 Table 3.4 sorting, QFD_MSAA=0/1 gating, QNX Screen buffer/pixmap
  * introspection + 1x retry + NV12 2-plane shared fd_bo refcounting,
- * EGL_KHR_image_pixmap, EGL_KHR_fence_sync, share_context + QFD_GLTHREAD,
- * TLS context/error isolation, and eglGetProcAddress.
+ * scaled-window resize churn prevention & fallback, EGL_KHR_image_pixmap,
+ * EGL_KHR_fence_sync, share_context + QFD_GLTHREAD, TLS context/error
+ * isolation, and eglGetProcAddress.
  */
 #include "qnx_egl_internal.h"
 
@@ -127,8 +128,24 @@ struct mock_screen_pixmap {
    int use_front_buffer_only;
 };
 
+struct mock_screen_window {
+   uint32_t magic;
+   int buffer_size[2];
+   int window_size[2];
+   int buf_count;
+   qnx_screen_buffer_t bufs[QNX_EGL_MAX_BUFFERS];
+   int swap_interval;
+   int fail_buffer_size;
+   int fail_window_size;
+   int queried_buffer_size;
+   int queried_window_size;
+   int queried_render_buffers;
+   int queried_render_buffer_count;
+};
+
 #define MOCK_BUF_MAGIC 0x4D425546u
 #define MOCK_PIX_MAGIC 0x4D504958u
+#define MOCK_WIN_MAGIC 0x4D57494Eu
 #define MAX_MOCK_BOS   64
 
 static struct fd_device g_mock_dev = { .id = 42 };
@@ -157,6 +174,10 @@ static int g_flush_calls = 0;
 static bool g_next_flush_creates_fence = false;
 static bool g_next_fence_signaled = true;
 static struct pipe_fence_handle *g_last_created_fence = NULL;
+
+static int g_swap_updater_start_calls = 0;
+static int g_swap_updater_stop_calls = 0;
+static int g_invalidate_state_calls = 0;
 
 static void *g_glapi_ctx = NULL;
 static void *g_glapi_dispatch = NULL;
@@ -197,6 +218,9 @@ reset_mock_counters(void)
    g_next_flush_creates_fence = false;
    g_next_fence_signaled = true;
    g_last_created_fence = NULL;
+   g_swap_updater_start_calls = 0;
+   g_swap_updater_stop_calls = 0;
+   g_invalidate_state_calls = 0;
    g_glapi_ctx = NULL;
    g_glapi_dispatch = NULL;
 }
@@ -527,56 +551,85 @@ _mesa_glapi_get_proc_address(const char *name)
    return NULL;
 }
 
-/* --- Stubs for surface/swap functions in qnx_egl_surface.c / swap.c --- */
+/* --- Stubs for swap/gallium helpers required by qnx_egl_surface.c --- */
 
-QNX_EGL_EXPORT EGLSurface
-qnx_egl_CreateWindowSurface(EGLDisplay dpy_in, EGLConfig config,
-                            EGLNativeWindowType win,
-                            const EGLint *attrib_list)
+QNX_EGL_HIDDEN void
+qnx_swap_updater_start(struct qnx_egl_surface *surf)
 {
-   (void)dpy_in; (void)config; (void)win; (void)attrib_list;
-   return EGL_NO_SURFACE;
+   g_swap_updater_start_calls++;
+   if (!surf || surf->swap_thread_started)
+      return;
+   const char *ss = getenv("QFD_SYNC_SWAP");
+   int sync_only = (ss && strcmp(ss, "1") == 0);
+   if (!sync_only && surf->zero_copy && surf->buf_count >= 2 &&
+       surf->dpy && surf->dpy->screen.post_window && surf->native_win) {
+      if (pthread_mutex_init(&surf->swap_mtx, NULL) == 0) {
+         if (pthread_cond_init(&surf->swap_cond, NULL) == 0) {
+            surf->swap_thread_started = 1;
+         } else {
+            pthread_mutex_destroy(&surf->swap_mtx);
+         }
+      }
+   }
 }
 
-QNX_EGL_EXPORT EGLSurface
-qnx_egl_CreatePbufferSurface(EGLDisplay dpy_in, EGLConfig config,
-                             const EGLint *attrib_list)
+QNX_EGL_HIDDEN void
+qnx_swap_updater_stop(struct qnx_egl_surface *surf)
 {
-   (void)dpy_in; (void)config; (void)attrib_list;
-   return EGL_NO_SURFACE;
+   if (!surf || !surf->swap_thread_started)
+      return;
+   g_swap_updater_stop_calls++;
+   pthread_cond_destroy(&surf->swap_cond);
+   pthread_mutex_destroy(&surf->swap_mtx);
+   surf->swap_thread_started = 0;
 }
 
-QNX_EGL_EXPORT EGLSurface
-qnx_egl_CreatePixmapSurface(EGLDisplay dpy_in, EGLConfig config,
-                            EGLNativePixmapType pixmap,
-                            const EGLint *attrib_list)
+void
+st_api_destroy_drawable(struct pipe_frontend_drawable *drawable)
 {
-   (void)dpy_in; (void)config; (void)pixmap; (void)attrib_list;
-   return EGL_NO_SURFACE;
+   (void)drawable;
 }
 
-QNX_EGL_EXPORT EGLBoolean
-qnx_egl_DestroySurface(EGLDisplay dpy_in, EGLSurface surface)
+void
+st_context_invalidate_state(struct st_context *st, unsigned flags)
 {
-   (void)dpy_in; (void)surface;
-   return EGL_TRUE;
+   (void)st;
+   (void)flags;
+   g_invalidate_state_calls++;
 }
 
-QNX_EGL_EXPORT EGLBoolean
-qnx_egl_QuerySurface(EGLDisplay dpy_in, EGLSurface surface,
-                     EGLint attribute, EGLint *value)
+void *
+pipe_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
+                 unsigned level, unsigned layer, unsigned access,
+                 unsigned x, unsigned y, unsigned w, unsigned h,
+                 struct pipe_transfer **transfer)
 {
-   (void)dpy_in; (void)surface; (void)attribute; (void)value;
-   return EGL_FALSE;
+   (void)pipe; (void)resource; (void)level; (void)layer;
+   (void)access; (void)x; (void)y; (void)w; (void)h;
+   if (transfer)
+      *transfer = NULL;
+   return NULL;
 }
 
-QNX_EGL_EXPORT EGLBoolean
-qnx_egl_SurfaceAttrib(EGLDisplay dpy_in, EGLSurface surface,
-                      EGLint attribute, EGLint value)
+void
+pipe_texture_unmap(struct pipe_context *pipe, struct pipe_transfer *transfer)
 {
-   (void)dpy_in; (void)surface; (void)attribute; (void)value;
-   return EGL_FALSE;
+   (void)pipe; (void)transfer;
 }
+
+void
+util_format_translate(enum pipe_format dst_format, void *dst,
+                      unsigned dst_stride, unsigned dst_x, unsigned dst_y,
+                      enum pipe_format src_format, const void *src,
+                      unsigned src_stride, unsigned src_x, unsigned src_y,
+                      unsigned width, unsigned height)
+{
+   (void)dst_format; (void)dst; (void)dst_stride; (void)dst_x; (void)dst_y;
+   (void)src_format; (void)src; (void)src_stride; (void)src_x; (void)src_y;
+   (void)width; (void)height;
+}
+
+/* --- Stubs for swap functions in qnx_egl_swap.c --- */
 
 QNX_EGL_EXPORT EGLBoolean
 qnx_egl_SwapInterval(EGLDisplay dpy_in, EGLint interval)
@@ -590,14 +643,6 @@ qnx_egl_SwapBuffers(EGLDisplay dpy_in, EGLSurface surface)
 {
    (void)dpy_in; (void)surface;
    return EGL_TRUE;
-}
-
-QNX_EGL_EXPORT EGLBoolean
-qnx_egl_CopyBuffers(EGLDisplay dpy_in, EGLSurface surface,
-                    EGLNativePixmapType target)
-{
-   (void)dpy_in; (void)surface; (void)target;
-   return EGL_FALSE;
 }
 
 /* --- Mock QNX Screen functions --- */
@@ -746,8 +791,34 @@ mock_get_pixmap_iv(void *pix_in, int pname, int *param)
 static int
 mock_get_window_iv(qnx_screen_window_t win, int pname, int *param)
 {
-   (void)win; (void)pname; (void)param;
-   return -1;
+   struct mock_screen_window *w = (struct mock_screen_window *)win;
+   if (!w || w->magic != MOCK_WIN_MAGIC || !param)
+      return -1;
+   switch (pname) {
+   case QNX_SCREEN_PROPERTY_BUFFER_SIZE:
+      w->queried_buffer_size++;
+      if (w->fail_buffer_size)
+         return -1;
+      param[0] = w->buffer_size[0];
+      param[1] = w->buffer_size[1];
+      return 0;
+   case QNX_SCREEN_PROPERTY_SIZE:
+      w->queried_window_size++;
+      if (w->fail_window_size)
+         return -1;
+      param[0] = w->window_size[0];
+      param[1] = w->window_size[1];
+      return 0;
+   case QNX_SCREEN_PROPERTY_RENDER_BUFFER_COUNT:
+      w->queried_render_buffer_count++;
+      *param = w->buf_count;
+      return 0;
+   case QNX_SCREEN_PROPERTY_SWAP_INTERVAL:
+      *param = w->swap_interval;
+      return 0;
+   default:
+      return -1;
+   }
 }
 
 static int
@@ -760,7 +831,15 @@ mock_set_window_iv(qnx_screen_window_t win, int pname, const int *param)
 static int
 mock_get_window_pv(qnx_screen_window_t win, int pname, void **param)
 {
-   (void)win; (void)pname; (void)param;
+   struct mock_screen_window *w = (struct mock_screen_window *)win;
+   if (!w || w->magic != MOCK_WIN_MAGIC || !param)
+      return -1;
+   if (pname == QNX_SCREEN_PROPERTY_RENDER_BUFFERS) {
+      w->queried_render_buffers++;
+      for (int i = 0; i < w->buf_count && i < QNX_EGL_MAX_BUFFERS; i++)
+         param[i] = w->bufs[i];
+      return 0;
+   }
    return -1;
 }
 
@@ -1904,6 +1983,166 @@ test_bind_api_tls_isolation(void)
    puts("  [PASS] test_bind_api_tls_isolation");
 }
 
+/* -------------------------------------------------------------------------- */
+/* Test 9: MDP4 scaled-window resize churn prevention & 0x28 fallback         */
+/* -------------------------------------------------------------------------- */
+
+static void
+init_mock_rgba_bufs(struct mock_screen_buf *bufs, int count, int w, int h,
+                    int stride, uint8_t *backing)
+{
+   for (int i = 0; i < count; i++) {
+      memset(&bufs[i], 0, sizeof(bufs[i]));
+      bufs[i].magic = MOCK_BUF_MAGIC;
+      bufs[i].dims[0] = w;
+      bufs[i].dims[1] = h;
+      bufs[i].format = QNX_SCREEN_FORMAT_RGBA8888;
+      bufs[i].stride = stride;
+      bufs[i].usage = 0x26;
+      bufs[i].vaddr = backing + (size_t)i * 64u;
+      bufs[i].paddr_ll = 0x10000000LL + (long long)i * 0x100000LL;
+   }
+}
+
+static void
+test_window_surface_scaled_no_resize_churn(void)
+{
+   unsetenv("QFD_SYNC_SWAP");
+   unsetenv("QFD_GLTHREAD");
+   EGLDisplay dpy = init_test_display();
+
+   const EGLint cfg_attrs[] = { EGL_CONFIG_ID, 1, EGL_NONE };
+   EGLConfig cfg = NULL;
+   EGLint ncfg = 0;
+   CHECK_EQ_INT(eglChooseConfig(dpy, cfg_attrs, &cfg, 1, &ncfg), EGL_TRUE);
+   CHECK_EQ_INT(ncfg, 1);
+
+   EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, NULL);
+   CHECK(ctx != EGL_NO_CONTEXT);
+
+   uint8_t dummy_px[256] = {0};
+   struct mock_screen_buf bufs_480[3];
+   struct mock_screen_buf bufs_640[3];
+   struct mock_screen_buf bufs_853[3];
+   init_mock_rgba_bufs(bufs_480, 3, 480, 272, 1920, dummy_px);
+   init_mock_rgba_bufs(bufs_640, 3, 640, 360, 2560, dummy_px);
+   init_mock_rgba_bufs(bufs_853, 3, 853, 480, 3456, dummy_px);
+
+   /* 1. MDP4 hardware-scaled window: BUFFER_SIZE={480,272} != SIZE={853,480} */
+   struct mock_screen_window win = {
+      .magic = MOCK_WIN_MAGIC,
+      .buffer_size = { 480, 272 },
+      .window_size = { 853, 480 },
+      .buf_count = 3,
+      .bufs = { &bufs_480[0], &bufs_480[1], &bufs_480[2] },
+      .swap_interval = 1,
+   };
+
+   EGLSurface egl_surf =
+      eglCreateWindowSurface(dpy, cfg, (EGLNativeWindowType)&win, NULL);
+   CHECK(egl_surf != EGL_NO_SURFACE);
+   struct qnx_egl_surface *surf = (struct qnx_egl_surface *)egl_surf;
+
+   EGLint w = 0, h = 0;
+   CHECK_EQ_INT(eglQuerySurface(dpy, egl_surf, EGL_WIDTH, &w), EGL_TRUE);
+   CHECK_EQ_INT(eglQuerySurface(dpy, egl_surf, EGL_HEIGHT, &h), EGL_TRUE);
+   CHECK_EQ_INT(w, 480);
+   CHECK_EQ_INT(h, 272);
+   CHECK_EQ_INT(surf->zero_copy, 1);
+   CHECK_EQ_INT(g_bo_allocs, 3);
+   CHECK_EQ_INT(g_bo_live, 3);
+   CHECK_EQ_INT(g_swap_updater_start_calls, 1);
+   CHECK_EQ_INT(g_swap_updater_stop_calls, 0);
+   CHECK_EQ_INT(surf->base.stamp, 1);
+
+   CHECK_EQ_INT(eglMakeCurrent(dpy, egl_surf, egl_surf, ctx), EGL_TRUE);
+
+   /* 2. 10 frames of check_resize + validate: zero 0x28 queries, zero churn */
+   win.queried_buffer_size = 0;
+   win.queried_window_size = 0;
+   win.queried_render_buffers = 0;
+   win.queried_render_buffer_count = 0;
+
+   const enum st_attachment_type statts[2] = {
+      ST_ATTACHMENT_BACK_LEFT,
+      ST_ATTACHMENT_DEPTH_STENCIL,
+   };
+   for (int frame = 0; frame < 10; frame++) {
+      struct pipe_resource *out[2] = { NULL, NULL };
+      qnx_surface_check_resize(surf);
+      CHECK(surf->base.validate(g_cur_ctx ? g_cur_ctx->st : NULL,
+                                &surf->base, statts, 2, out, NULL));
+      CHECK(out[0] != NULL);
+      CHECK(out[1] != NULL);
+      pipe_resource_reference(&out[0], NULL);
+      pipe_resource_reference(&out[1], NULL);
+   }
+
+   CHECK_EQ_INT(win.queried_buffer_size, 20);
+   CHECK_EQ_INT(win.queried_window_size, 0);
+   CHECK_EQ_INT(win.queried_render_buffers, 0);
+   CHECK_EQ_INT(win.queried_render_buffer_count, 0);
+   CHECK_EQ_INT(surf->base.stamp, 1);
+   CHECK_EQ_INT(g_bo_allocs, 3);
+   CHECK_EQ_INT(g_bo_dels, 0);
+   CHECK_EQ_INT(g_swap_updater_stop_calls, 0);
+   CHECK_EQ_INT(g_invalidate_state_calls, 0);
+
+   /* 3. Real buffer resize (480x272 -> 640x360) via 0x05 only */
+   win.buffer_size[0] = 640;
+   win.buffer_size[1] = 360;
+   for (int i = 0; i < 3; i++)
+      win.bufs[i] = &bufs_640[i];
+
+   qnx_surface_check_resize(surf);
+   CHECK_EQ_INT(win.queried_window_size, 0);
+   CHECK_EQ_INT(eglQuerySurface(dpy, egl_surf, EGL_WIDTH, &w), EGL_TRUE);
+   CHECK_EQ_INT(eglQuerySurface(dpy, egl_surf, EGL_HEIGHT, &h), EGL_TRUE);
+   CHECK_EQ_INT(w, 640);
+   CHECK_EQ_INT(h, 360);
+   CHECK_EQ_INT(surf->base.stamp, 2);
+   CHECK_EQ_INT(g_swap_updater_stop_calls, 1);
+   CHECK_EQ_INT(g_swap_updater_start_calls, 2);
+   CHECK_EQ_INT(g_bo_allocs, 6);
+   CHECK_EQ_INT(g_bo_dels, 3);
+   CHECK_EQ_INT(g_bo_live, 3);
+   CHECK_EQ_INT(g_invalidate_state_calls, 1);
+
+   /* 4. Fallback to QNX_SCREEN_PROPERTY_SIZE (0x28) when 0x05 fails */
+   win.fail_buffer_size = 1;
+   win.window_size[0] = 853;
+   win.window_size[1] = 480;
+   for (int i = 0; i < 3; i++)
+      win.bufs[i] = &bufs_853[i];
+
+   qnx_surface_check_resize(surf);
+   CHECK(win.queried_window_size >= 1);
+   CHECK_EQ_INT(eglQuerySurface(dpy, egl_surf, EGL_WIDTH, &w), EGL_TRUE);
+   CHECK_EQ_INT(eglQuerySurface(dpy, egl_surf, EGL_HEIGHT, &h), EGL_TRUE);
+   CHECK_EQ_INT(w, 853);
+   CHECK_EQ_INT(h, 480);
+   CHECK_EQ_INT(surf->base.stamp, 3);
+   CHECK_EQ_INT(g_bo_live, 3);
+   CHECK_EQ_INT(g_swap_updater_stop_calls, 2);
+   CHECK_EQ_INT(g_swap_updater_start_calls, 3);
+
+   /* 5. Double-fail (both 0x05 and 0x28 fail): clean no-op */
+   win.fail_buffer_size = 1;
+   win.fail_window_size = 1;
+   qnx_surface_check_resize(surf);
+   CHECK_EQ_INT(surf->base.stamp, 3);
+   CHECK_EQ_INT(g_bo_live, 3);
+
+   /* 6. Clean teardown: zero leaked BOs */
+   CHECK_EQ_INT(eglDestroySurface(dpy, egl_surf), EGL_TRUE);
+   CHECK_EQ_INT(g_swap_updater_stop_calls, 3);
+   CHECK_EQ_INT(g_bo_live, 0);
+
+   CHECK_EQ_INT(eglDestroyContext(dpy, ctx), EGL_TRUE);
+   teardown_test_display(dpy);
+   puts("  [PASS] test_window_surface_scaled_no_resize_churn");
+}
+
 int
 main(void)
 {
@@ -1916,6 +2155,7 @@ main(void)
    test_context_share_glthread_and_tls();
    test_get_proc_address();
    test_bind_api_tls_isolation();
+   test_window_surface_scaled_no_resize_churn();
    puts("test_egl_host: ALL PASS");
    return g_failures ? 1 : 0;
 }

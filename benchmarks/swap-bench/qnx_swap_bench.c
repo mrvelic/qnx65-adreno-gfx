@@ -56,24 +56,77 @@ typedef int  (*display_get_resolution_fn)(int *, int *);
 typedef void *qnx_screen_window_t;
 typedef void *qnx_screen_display_t;
 typedef void *qnx_screen_context_t;
+typedef void *qnx_screen_buffer_t;
 typedef int (*screen_get_window_property_iv_fn)(qnx_screen_window_t, int, int *);
 typedef int (*screen_get_window_property_pv_fn)(qnx_screen_window_t, int, void **);
 typedef int (*screen_set_window_property_iv_fn)(qnx_screen_window_t, int, const int *);
+typedef int (*screen_set_window_property_cv_fn)(qnx_screen_window_t, int, int, const char *);
+typedef int (*screen_set_window_property_pv_fn)(qnx_screen_window_t, int, void **);
 typedef int (*screen_create_window_buffers_fn)(qnx_screen_window_t, int);
 typedef int (*screen_destroy_window_buffers_fn)(qnx_screen_window_t);
 typedef int (*screen_get_context_property_iv_fn)(qnx_screen_context_t, int, int *);
 typedef int (*screen_get_context_property_pv_fn)(qnx_screen_context_t, int, void **);
+typedef int (*screen_get_display_property_iv_fn)(qnx_screen_display_t, int, int *);
+typedef int (*screen_create_context_fn)(qnx_screen_context_t *, int);
+typedef int (*screen_destroy_context_fn)(qnx_screen_context_t);
+typedef int (*screen_create_window_fn)(qnx_screen_window_t *, qnx_screen_context_t);
+typedef int (*screen_destroy_window_fn)(qnx_screen_window_t);
+typedef int (*screen_flush_context_fn)(qnx_screen_context_t, int);
+typedef int (*screen_post_window_fn)(qnx_screen_window_t, qnx_screen_buffer_t, int,
+                                     const int *, int);
+typedef int (*screen_get_buffer_property_pv_fn)(qnx_screen_buffer_t, int, void **);
+typedef int (*screen_get_buffer_property_iv_fn)(qnx_screen_buffer_t, int, int *);
 typedef int (*screen_wait_vsync_fn)(qnx_screen_display_t);
 
 enum {
-   QNX_DISPLAYABLE_HMI                 = 16,
-   QNX_SCREEN_PROPERTY_BUFFER_COUNT    = 4,
-   QNX_SCREEN_PROPERTY_DISPLAY         = 11,
-   QNX_SCREEN_PROPERTY_SWAP_INTERVAL   = 45,
-   QNX_SCREEN_PROPERTY_RENDER_BUFFER_COUNT = 53,
-   QNX_SCREEN_PROPERTY_DISPLAY_COUNT   = 59,
-   QNX_SCREEN_PROPERTY_DISPLAYS        = 60,
-   QNX_SCREEN_PROPERTY_CONTEXT         = 95
+   QNX_DISPLAYABLE_HMI                     = 16,
+   QNX_SCREEN_APPLICATION_CONTEXT          = 0,
+   QNX_SCREEN_WINDOW_MANAGER_CONTEXT       = 1,
+
+   QNX_SCREEN_PROPERTY_ALPHA_MODE          = 0x01,
+   QNX_SCREEN_PROPERTY_BUFFER_COUNT        = 0x04,
+   QNX_SCREEN_PROPERTY_BUFFER_SIZE         = 0x05,
+   QNX_SCREEN_PROPERTY_CLASS               = 0x07,
+   QNX_SCREEN_PROPERTY_DISPLAY             = 0x0b,
+   QNX_SCREEN_PROPERTY_FORMAT              = 0x0e,
+   QNX_SCREEN_PROPERTY_GLOBAL_ALPHA        = 0x10,
+   QNX_SCREEN_PROPERTY_PIPELINE            = 0x11,
+   QNX_SCREEN_PROPERTY_ID_STRING           = 0x14,
+   QNX_SCREEN_PROPERTY_POINTER             = 0x22,
+   QNX_SCREEN_PROPERTY_POSITION            = 0x23,
+   QNX_SCREEN_PROPERTY_RENDER_BUFFERS      = 0x25,
+   QNX_SCREEN_PROPERTY_SIZE                = 0x28,
+   QNX_SCREEN_PROPERTY_SOURCE_SIZE         = 0x2a,
+   QNX_SCREEN_PROPERTY_STRIDE              = 0x2c,
+   QNX_SCREEN_PROPERTY_SWAP_INTERVAL       = 0x2d,
+   QNX_SCREEN_PROPERTY_TRANSPARENCY        = 0x2e,
+   QNX_SCREEN_PROPERTY_USAGE               = 0x30,
+   QNX_SCREEN_PROPERTY_VISIBLE             = 0x33,
+   QNX_SCREEN_PROPERTY_RENDER_BUFFER_COUNT = 0x35,
+   QNX_SCREEN_PROPERTY_ZORDER              = 0x36,
+   QNX_SCREEN_PROPERTY_SCALE_QUALITY       = 0x38,
+   QNX_SCREEN_PROPERTY_DISPLAY_COUNT       = 0x3b,
+   QNX_SCREEN_PROPERTY_DISPLAYS            = 0x3c,
+   QNX_SCREEN_PROPERTY_ID                  = 0x57,
+   QNX_SCREEN_PROPERTY_CONTEXT             = 0x5f,
+
+   QNX_SCREEN_FORMAT_RGB565                = 6,
+   QNX_SCREEN_FORMAT_RGBA8888              = 8,
+   QNX_SCREEN_FORMAT_RGBX8888              = 9,
+
+   QNX_SCREEN_USAGE_WRITE                  = 0x0004,
+   QNX_SCREEN_USAGE_OPENGL_ES2             = 0x0020,
+   QNX_SCREEN_USAGE_VIDEO                  = 0x0080,
+   QNX_SCREEN_USAGE_OVERLAY                = 0x0400,
+
+   QNX_SCREEN_TRANSPARENCY_SOURCE_OVER     = 3,
+   QNX_SCREEN_TRANSPARENCY_NONE            = 4
+};
+
+enum window_mode_id {
+   WIN_MODE_DISPLAYINIT = 0,
+   WIN_MODE_MDP4_DM,
+   WIN_MODE_MDP4_DIRECT
 };
 
 enum bench_mode_id {
@@ -126,13 +179,19 @@ struct options {
    const char *mode_arg;
    bool sweep;
    enum bench_mode_id single_mode;
+   enum window_mode_id window_mode;
    double seconds;
    int buffers;
    unsigned width;
    unsigned height;
+   unsigned dst_width;
+   unsigned dst_height;
    int displayable;
    int context;
    int display;
+   int pipeline;
+   int zorder;
+   int screen_usage;
    bool route;
    bool time_based;
    bool force_vsync;
@@ -141,6 +200,13 @@ struct options {
    unsigned stress_mb;
    unsigned stress_churn_every;
    const char *csv_path;
+
+   bool osd_plane;
+   double osd_hz;
+   int osd_pipeline;
+   unsigned osd_width;
+   unsigned osd_height;
+   int osd_zorder;
 };
 
 struct platform {
@@ -154,17 +220,48 @@ struct platform {
    int kd_window;
    bool routed;
    int routed_display;
+   bool owns_screen_win;
    unsigned width;
    unsigned height;
+   unsigned disp_w;
+   unsigned disp_h;
    int actual_buffers;
+   int assigned_pipeline;
 
+   qnx_screen_context_t screen_ctx;
    qnx_screen_display_t screen_display;
    bool screen_vsync_capable;
    screen_get_window_property_iv_fn screen_get_iv;
+   screen_get_window_property_pv_fn screen_get_pv;
    screen_set_window_property_iv_fn screen_set_iv;
+   screen_set_window_property_cv_fn screen_set_cv;
+   screen_set_window_property_pv_fn screen_set_pv;
    screen_create_window_buffers_fn screen_create_buffers;
    screen_destroy_window_buffers_fn screen_destroy_buffers;
+   screen_get_context_property_iv_fn screen_get_ctx_iv;
+   screen_get_context_property_pv_fn screen_get_ctx_pv;
+   screen_get_display_property_iv_fn screen_get_disp_iv;
+   screen_create_context_fn screen_create_ctx;
+   screen_destroy_context_fn screen_destroy_ctx;
+   screen_create_window_fn screen_create_win;
+   screen_destroy_window_fn screen_destroy_win;
+   screen_flush_context_fn screen_flush_ctx;
+   screen_post_window_fn screen_post_win;
+   screen_get_buffer_property_pv_fn screen_get_buf_pv;
+   screen_get_buffer_property_iv_fn screen_get_buf_iv;
    screen_wait_vsync_fn screen_wait_vsync;
+
+   bool osd_active;
+   qnx_screen_context_t osd_ctx;
+   qnx_screen_window_t osd_win;
+   qnx_screen_buffer_t osd_bufs[3];
+   void *osd_ptrs[3];
+   int osd_strides[3];
+   unsigned osd_w;
+   unsigned osd_h;
+   unsigned osd_buf_count;
+   unsigned osd_cur_buf;
+   int osd_assigned_pipeline;
 };
 
 struct color_vert {
@@ -412,66 +509,96 @@ static void qnx_restore_context(struct platform *p)
    p->routed = false;
 }
 
-static void qnx_init_screen_vsync(struct platform *p)
+static bool qnx_load_screen_lib(struct platform *p)
 {
    static const char *const screen_paths[] = {
       "/proc/boot/libscreen.so.1",
       "libscreen.so.1",
       NULL
    };
-   screen_get_window_property_pv_fn get_window_pv;
-   screen_get_context_property_iv_fn get_context_iv;
-   screen_get_context_property_pv_fn get_context_pv;
-   qnx_screen_context_t screen_ctx = NULL;
+
+   if (p->screen_lib)
+      return true;
 
    p->screen_lib = dlopen_first(screen_paths);
    if (!p->screen_lib) {
       fprintf(stderr, "qnx_swap_bench: libscreen.so.1 unavailable: %s\n",
               dlerror());
-      return;
+      return false;
    }
 
-   get_window_pv = (screen_get_window_property_pv_fn)dlsym(p->screen_lib,
+   p->screen_get_pv = (screen_get_window_property_pv_fn)dlsym(p->screen_lib,
          "screen_get_window_property_pv");
    p->screen_get_iv = (screen_get_window_property_iv_fn)dlsym(p->screen_lib,
          "screen_get_window_property_iv");
    p->screen_set_iv = (screen_set_window_property_iv_fn)dlsym(p->screen_lib,
          "screen_set_window_property_iv");
+   p->screen_set_cv = (screen_set_window_property_cv_fn)dlsym(p->screen_lib,
+         "screen_set_window_property_cv");
+   p->screen_set_pv = (screen_set_window_property_pv_fn)dlsym(p->screen_lib,
+         "screen_set_window_property_pv");
    p->screen_create_buffers = (screen_create_window_buffers_fn)dlsym(p->screen_lib,
          "screen_create_window_buffers");
    p->screen_destroy_buffers = (screen_destroy_window_buffers_fn)dlsym(p->screen_lib,
          "screen_destroy_window_buffers");
-   get_context_iv = (screen_get_context_property_iv_fn)dlsym(p->screen_lib,
+   p->screen_get_ctx_iv = (screen_get_context_property_iv_fn)dlsym(p->screen_lib,
          "screen_get_context_property_iv");
-   get_context_pv = (screen_get_context_property_pv_fn)dlsym(p->screen_lib,
+   p->screen_get_ctx_pv = (screen_get_context_property_pv_fn)dlsym(p->screen_lib,
          "screen_get_context_property_pv");
+   p->screen_get_disp_iv = (screen_get_display_property_iv_fn)dlsym(p->screen_lib,
+         "screen_get_display_property_iv");
+   p->screen_create_ctx = (screen_create_context_fn)dlsym(p->screen_lib,
+         "screen_create_context");
+   p->screen_destroy_ctx = (screen_destroy_context_fn)dlsym(p->screen_lib,
+         "screen_destroy_context");
+   p->screen_create_win = (screen_create_window_fn)dlsym(p->screen_lib,
+         "screen_create_window");
+   p->screen_destroy_win = (screen_destroy_window_fn)dlsym(p->screen_lib,
+         "screen_destroy_window");
+   p->screen_flush_ctx = (screen_flush_context_fn)dlsym(p->screen_lib,
+         "screen_flush_context");
+   p->screen_post_win = (screen_post_window_fn)dlsym(p->screen_lib,
+         "screen_post_window");
+   p->screen_get_buf_pv = (screen_get_buffer_property_pv_fn)dlsym(p->screen_lib,
+         "screen_get_buffer_property_pv");
+   p->screen_get_buf_iv = (screen_get_buffer_property_iv_fn)dlsym(p->screen_lib,
+         "screen_get_buffer_property_iv");
    p->screen_wait_vsync = (screen_wait_vsync_fn)dlsym(p->screen_lib,
          "screen_wait_vsync");
+   return true;
+}
 
-   if (!get_window_pv || !p->screen_wait_vsync) {
+static void qnx_init_screen_vsync(struct platform *p)
+{
+   qnx_screen_context_t screen_ctx = NULL;
+
+   if (!qnx_load_screen_lib(p))
+      return;
+
+   if (!p->screen_get_pv || !p->screen_wait_vsync) {
       fprintf(stderr, "qnx_swap_bench: Screen vsync probe incomplete "
               "(get_pv=%p wait_vsync=%p)\n",
-              (void *)get_window_pv, (void *)p->screen_wait_vsync);
+              (void *)p->screen_get_pv, (void *)p->screen_wait_vsync);
       return;
    }
 
-   if (get_window_pv((qnx_screen_window_t)p->native_window,
-                     QNX_SCREEN_PROPERTY_DISPLAY,
-                     (void **)&p->screen_display) != 0)
+   if (p->screen_get_pv((qnx_screen_window_t)p->native_window,
+                        QNX_SCREEN_PROPERTY_DISPLAY,
+                        (void **)&p->screen_display) != 0)
       p->screen_display = NULL;
 
-   if (!p->screen_display && get_context_iv && get_context_pv &&
-       get_window_pv((qnx_screen_window_t)p->native_window,
-                     QNX_SCREEN_PROPERTY_CONTEXT, (void **)&screen_ctx) == 0 &&
+   if (!p->screen_display && p->screen_get_ctx_iv && p->screen_get_ctx_pv &&
+       p->screen_get_pv((qnx_screen_window_t)p->native_window,
+                        QNX_SCREEN_PROPERTY_CONTEXT, (void **)&screen_ctx) == 0 &&
        screen_ctx) {
       int display_count = 0;
-      if (get_context_iv(screen_ctx, QNX_SCREEN_PROPERTY_DISPLAY_COUNT,
-                         &display_count) == 0 &&
+      if (p->screen_get_ctx_iv(screen_ctx, QNX_SCREEN_PROPERTY_DISPLAY_COUNT,
+                               &display_count) == 0 &&
           display_count > 0 && display_count < 32) {
          void **displays = (void **)calloc((size_t)display_count, sizeof(void *));
          if (displays) {
-            if (get_context_pv(screen_ctx, QNX_SCREEN_PROPERTY_DISPLAYS,
-                               displays) == 0)
+            if (p->screen_get_ctx_pv(screen_ctx, QNX_SCREEN_PROPERTY_DISPLAYS,
+                                     displays) == 0)
                p->screen_display = (qnx_screen_display_t)displays[0];
             free(displays);
          }
@@ -560,6 +687,36 @@ static void platform_destroy(struct platform *p)
       eglTerminate(p->egl_display);
    }
    qnx_restore_context(p);
+
+   /* Tear down OSD plane first so VIG2 never leaks WFD_ERROR_IN_USE. */
+   if (p->osd_win || p->osd_ctx) {
+      qnx_screen_context_t osd_flush_ctx = p->osd_ctx ? p->osd_ctx : p->screen_ctx;
+      if (p->osd_win) {
+         if (p->screen_destroy_buffers)
+            (void)p->screen_destroy_buffers(p->osd_win);
+         if (p->screen_destroy_win)
+            (void)p->screen_destroy_win(p->osd_win);
+      }
+      if (osd_flush_ctx && p->screen_flush_ctx)
+         (void)p->screen_flush_ctx(osd_flush_ctx, 0);
+      if (p->osd_ctx && p->screen_destroy_ctx)
+         (void)p->screen_destroy_ctx(p->osd_ctx);
+   }
+
+   /* Tear down primary MDP4 window and context cleanly. */
+   if (p->owns_screen_win && p->native_window) {
+      if (p->screen_destroy_buffers)
+         (void)p->screen_destroy_buffers((qnx_screen_window_t)p->native_window);
+      if (p->screen_destroy_win)
+         (void)p->screen_destroy_win((qnx_screen_window_t)p->native_window);
+   }
+   if (p->screen_ctx) {
+      if (p->screen_flush_ctx)
+         (void)p->screen_flush_ctx(p->screen_ctx, 0);
+      if (p->screen_destroy_ctx)
+         (void)p->screen_destroy_ctx(p->screen_ctx);
+   }
+
    if (p->screen_lib)
       dlclose(p->screen_lib);
    if (p->display_lib)
@@ -568,6 +725,461 @@ static void platform_destroy(struct platform *p)
    p->egl_display = EGL_NO_DISPLAY;
    p->egl_context = EGL_NO_CONTEXT;
    p->egl_surface = EGL_NO_SURFACE;
+   p->actual_buffers = -1;
+   p->assigned_pipeline = -1;
+   p->osd_assigned_pipeline = -1;
+}
+
+static bool platform_init_mdp4(struct platform *p, const struct options *o)
+{
+   qnx_screen_window_t win = NULL;
+   qnx_screen_display_t target = NULL;
+   int disp_w = 1024;
+   int disp_h = 480;
+   int ctx_type = (o->window_mode == WIN_MODE_MDP4_DM)
+         ? QNX_SCREEN_APPLICATION_CONTEXT
+         : QNX_SCREEN_WINDOW_MANAGER_CONTEXT;
+   int display_count = 0;
+
+   if (!qnx_load_screen_lib(p))
+      return false;
+
+   if (!p->screen_create_ctx || !p->screen_destroy_ctx ||
+       !p->screen_create_win || !p->screen_destroy_win ||
+       !p->screen_flush_ctx || !p->screen_set_cv || !p->screen_set_pv ||
+       !p->screen_get_disp_iv || !p->screen_get_iv || !p->screen_get_pv ||
+       !p->screen_set_iv || !p->screen_create_buffers ||
+       !p->screen_destroy_buffers || !p->screen_get_ctx_iv ||
+       !p->screen_get_ctx_pv) {
+      fprintf(stderr, "qnx_swap_bench: required libscreen.so.1 MDP4 symbols missing\n");
+      return false;
+   }
+
+   if (p->screen_create_ctx(&p->screen_ctx, ctx_type) != 0 || !p->screen_ctx) {
+      fprintf(stderr, "qnx_swap_bench: screen_create_context(type=%d) failed errno=%d\n",
+              ctx_type, errno);
+      return false;
+   }
+
+   if (p->screen_create_win(&win, p->screen_ctx) != 0 || !win) {
+      fprintf(stderr, "qnx_swap_bench: screen_create_window failed errno=%d\n",
+              errno);
+      return false;
+   }
+   p->native_window = (EGLNativeWindowType)win;
+   p->owns_screen_win = true;
+
+   if (p->screen_get_ctx_iv(p->screen_ctx, QNX_SCREEN_PROPERTY_DISPLAY_COUNT,
+                            &display_count) == 0 &&
+       display_count > 0 && display_count < 32) {
+      void **displays = (void **)calloc((size_t)display_count, sizeof(void *));
+      if (!displays) {
+         fprintf(stderr, "qnx_swap_bench: display list allocation failed\n");
+         return false;
+      }
+      if (p->screen_get_ctx_pv(p->screen_ctx, QNX_SCREEN_PROPERTY_DISPLAYS,
+                               displays) == 0) {
+         target = (qnx_screen_display_t)displays[0];
+         for (int di = 0; di < display_count; di++) {
+            int sz[2] = { 0, 0 };
+            int did = 0;
+            if (!displays[di])
+               continue;
+            (void)p->screen_get_disp_iv((qnx_screen_display_t)displays[di],
+                                        QNX_SCREEN_PROPERTY_SIZE, sz);
+            (void)p->screen_get_disp_iv((qnx_screen_display_t)displays[di],
+                                        QNX_SCREEN_PROPERTY_ID, &did);
+            if (did == 4 || sz[0] == 1024 || sz[0] == 800) {
+               target = (qnx_screen_display_t)displays[di];
+               if (sz[0] > 0 && sz[1] > 0) {
+                  disp_w = sz[0];
+                  disp_h = sz[1];
+               }
+               break;
+            }
+         }
+         if (target == (qnx_screen_display_t)displays[0] && displays[0]) {
+            int sz0[2] = { 0, 0 };
+            if (p->screen_get_disp_iv(target, QNX_SCREEN_PROPERTY_SIZE, sz0) == 0 &&
+                sz0[0] > 0 && sz0[1] > 0) {
+               disp_w = sz0[0];
+               disp_h = sz0[1];
+            }
+         }
+      }
+      free(displays);
+   }
+
+   if (!target) {
+      fprintf(stderr, "qnx_swap_bench: no QNX Screen displays found\n");
+      return false;
+   }
+
+   p->screen_display = target;
+   p->disp_w = (unsigned)disp_w;
+   p->disp_h = (unsigned)disp_h;
+   p->screen_vsync_capable = (p->screen_display != NULL &&
+                              p->screen_wait_vsync != NULL);
+
+   int dst_w = o->dst_width ? (int)o->dst_width : (int)o->width;
+   int dst_h = o->dst_height ? (int)o->dst_height : (int)o->height;
+   if (dst_w < 1) dst_w = 1;
+   if (dst_h < 1) dst_h = 1;
+   if (dst_w > disp_w) dst_w = disp_w;
+   if (dst_h > disp_h) dst_h = disp_h;
+   int dst_x = (disp_w - dst_w) / 2;
+   int dst_y = (disp_h - dst_h) / 2;
+   if (dst_x < 0) dst_x = 0;
+   if (dst_y < 0) dst_y = 0;
+
+   if (o->window_mode == WIN_MODE_MDP4_DM) {
+      char id_buf[32];
+      snprintf(id_buf, sizeof(id_buf), "%d", o->displayable);
+      if (p->screen_set_cv(win, QNX_SCREEN_PROPERTY_ID_STRING,
+                           (int)strlen(id_buf), id_buf) != 0) {
+         fprintf(stderr, "qnx_swap_bench: set ID_STRING='%s' failed errno=%d\n",
+                 id_buf, errno);
+         return false;
+      }
+      if (o->pipeline > 0) {
+         if (p->screen_set_pv(win, QNX_SCREEN_PROPERTY_DISPLAY,
+                              (void **)&target) != 0) {
+            fprintf(stderr, "qnx_swap_bench: set DISPLAY failed errno=%d\n", errno);
+            return false;
+         }
+         int req_pipe = o->pipeline;
+         if (p->screen_set_iv(win, QNX_SCREEN_PROPERTY_PIPELINE, &req_pipe) != 0) {
+            fprintf(stderr, "qnx_swap_bench: set PIPELINE=%d failed errno=%d\n",
+                    req_pipe, errno);
+            return false;
+         }
+      } else {
+         const char *cls = "media";
+         if (p->screen_set_cv(win, QNX_SCREEN_PROPERTY_CLASS,
+                              (int)strlen(cls), cls) != 0) {
+            fprintf(stderr, "qnx_swap_bench: set CLASS='%s' failed errno=%d\n",
+                    cls, errno);
+            return false;
+         }
+      }
+      int visible = 0;
+      if (p->screen_set_iv(win, QNX_SCREEN_PROPERTY_VISIBLE, &visible) != 0)
+         fprintf(stderr, "qnx_swap_bench: set VISIBLE=0 failed errno=%d\n", errno);
+   } else {
+      const char *id_str = "swapbench";
+      if (p->screen_set_pv(win, QNX_SCREEN_PROPERTY_DISPLAY,
+                           (void **)&target) != 0) {
+         fprintf(stderr, "qnx_swap_bench: set DISPLAY failed errno=%d\n", errno);
+         return false;
+      }
+      if (p->screen_set_cv(win, QNX_SCREEN_PROPERTY_ID_STRING,
+                           (int)strlen(id_str), id_str) != 0) {
+         fprintf(stderr, "qnx_swap_bench: set ID_STRING='%s' failed errno=%d\n",
+                 id_str, errno);
+         return false;
+      }
+      if (o->pipeline > 0) {
+         int req_pipe = o->pipeline;
+         if (p->screen_set_iv(win, QNX_SCREEN_PROPERTY_PIPELINE, &req_pipe) != 0) {
+            fprintf(stderr, "qnx_swap_bench: set PIPELINE=%d failed errno=%d\n",
+                    req_pipe, errno);
+            return false;
+         }
+      } else {
+         static const int probe_pipes[3] = { 6, 7, 2 };
+         bool pipe_ok = false;
+         for (size_t pi = 0; pi < ARRAY_SIZE(probe_pipes); pi++) {
+            int cand = probe_pipes[pi];
+            if (o->osd_plane && cand == o->osd_pipeline)
+               continue;
+            if (p->screen_set_iv(win, QNX_SCREEN_PROPERTY_PIPELINE, &cand) == 0) {
+               pipe_ok = true;
+               break;
+            }
+            fprintf(stderr, "qnx_swap_bench: probe PIPELINE=%d failed errno=%d\n",
+                    cand, errno);
+         }
+         if (!pipe_ok) {
+            fprintf(stderr, "qnx_swap_bench: no direct MDP4 pipeline available\n");
+            return false;
+         }
+      }
+      int zorder = o->zorder;
+      if (p->screen_set_iv(win, QNX_SCREEN_PROPERTY_ZORDER, &zorder) != 0)
+         fprintf(stderr, "qnx_swap_bench: set ZORDER=%d failed errno=%d\n",
+                 zorder, errno);
+      int visible = 1;
+      if (p->screen_set_iv(win, QNX_SCREEN_PROPERTY_VISIBLE, &visible) != 0)
+         fprintf(stderr, "qnx_swap_bench: set VISIBLE=1 failed errno=%d\n", errno);
+   }
+
+   {
+      int usage = o->screen_usage;
+      int fmt = QNX_SCREEN_FORMAT_RGBA8888;
+      int alpha_mode = 0;
+      int global_alpha = 255;
+      int transp = QNX_SCREEN_TRANSPARENCY_NONE;
+      int swap_int = 0;
+      int buf_sz[2] = { (int)o->width, (int)o->height };
+      int src_sz[2] = { (int)o->width, (int)o->height };
+      int dst_sz[2] = { dst_w, dst_h };
+      int dst_pos[2] = { dst_x, dst_y };
+
+      if (p->screen_set_iv(win, QNX_SCREEN_PROPERTY_USAGE, &usage) != 0) {
+         fprintf(stderr, "qnx_swap_bench: set USAGE=0x%x failed errno=%d\n",
+                 (unsigned)usage, errno);
+         return false;
+      }
+      if (p->screen_set_iv(win, QNX_SCREEN_PROPERTY_FORMAT, &fmt) != 0) {
+         fprintf(stderr, "qnx_swap_bench: set FORMAT=%d failed errno=%d\n",
+                 fmt, errno);
+         return false;
+      }
+      (void)p->screen_set_iv(win, QNX_SCREEN_PROPERTY_ALPHA_MODE, &alpha_mode);
+      (void)p->screen_set_iv(win, QNX_SCREEN_PROPERTY_GLOBAL_ALPHA, &global_alpha);
+      (void)p->screen_set_iv(win, QNX_SCREEN_PROPERTY_TRANSPARENCY, &transp);
+      (void)p->screen_set_iv(win, QNX_SCREEN_PROPERTY_SWAP_INTERVAL, &swap_int);
+      if (p->screen_set_iv(win, QNX_SCREEN_PROPERTY_BUFFER_SIZE, buf_sz) != 0) {
+         fprintf(stderr, "qnx_swap_bench: set BUFFER_SIZE=%dx%d failed errno=%d\n",
+                 buf_sz[0], buf_sz[1], errno);
+         return false;
+      }
+      (void)p->screen_set_iv(win, QNX_SCREEN_PROPERTY_SOURCE_SIZE, src_sz);
+      (void)p->screen_set_iv(win, QNX_SCREEN_PROPERTY_SIZE, dst_sz);
+      (void)p->screen_set_iv(win, QNX_SCREEN_PROPERTY_POSITION, dst_pos);
+   }
+
+   if (p->screen_create_buffers(win, o->buffers) != 0) {
+      fprintf(stderr, "qnx_swap_bench: screen_create_window_buffers(%d) failed errno=%d\n",
+              o->buffers, errno);
+      return false;
+   }
+   if (p->screen_flush_ctx(p->screen_ctx, 0) != 0)
+      fprintf(stderr, "qnx_swap_bench: screen_flush_context failed errno=%d\n", errno);
+
+   {
+      int rb_usage = 0, rb_pipe = -1, rb_cnt = 0, rb_fmt = 0;
+      int rb_bsz[2] = { 0, 0 }, rb_sz[2] = { 0, 0 }, rb_pos[2] = { 0, 0 };
+      int rb_swap = -1, rb_vis = -1, rb_z = -1;
+
+      (void)p->screen_get_iv(win, QNX_SCREEN_PROPERTY_USAGE, &rb_usage);
+      (void)p->screen_get_iv(win, QNX_SCREEN_PROPERTY_PIPELINE, &rb_pipe);
+      (void)p->screen_get_iv(win, QNX_SCREEN_PROPERTY_RENDER_BUFFER_COUNT, &rb_cnt);
+      (void)p->screen_get_iv(win, QNX_SCREEN_PROPERTY_FORMAT, &rb_fmt);
+      (void)p->screen_get_iv(win, QNX_SCREEN_PROPERTY_BUFFER_SIZE, rb_bsz);
+      (void)p->screen_get_iv(win, QNX_SCREEN_PROPERTY_SIZE, rb_sz);
+      (void)p->screen_get_iv(win, QNX_SCREEN_PROPERTY_POSITION, rb_pos);
+      (void)p->screen_get_iv(win, QNX_SCREEN_PROPERTY_SWAP_INTERVAL, &rb_swap);
+      (void)p->screen_get_iv(win, QNX_SCREEN_PROPERTY_VISIBLE, &rb_vis);
+      (void)p->screen_get_iv(win, QNX_SCREEN_PROPERTY_ZORDER, &rb_z);
+
+      p->actual_buffers = (rb_cnt > 0) ? rb_cnt : o->buffers;
+      p->assigned_pipeline = rb_pipe;
+
+      fprintf(stderr,
+              "qnx_swap_bench: mdp4 (%s) disp=%dx%d pipe=%d usage=0x%x fmt=%d "
+              "bufs=%d buf=%dx%d dst=%dx%d@(%d,%d) swap_int=%d vis=%d zorder=%d\n",
+              (o->window_mode == WIN_MODE_MDP4_DM) ? "mdp4-dm" : "mdp4-direct",
+              disp_w, disp_h, rb_pipe, (unsigned)rb_usage, rb_fmt,
+              p->actual_buffers, rb_bsz[0], rb_bsz[1],
+              rb_sz[0], rb_sz[1], rb_pos[0], rb_pos[1],
+              rb_swap, rb_vis, rb_z);
+   }
+
+   if (o->window_mode == WIN_MODE_MDP4_DM && o->route) {
+      if (!qnx_route_context(p, o)) {
+         fprintf(stderr, "qnx_swap_bench: context routing failed\n");
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static bool platform_init_osd(struct platform *p, const struct options *o)
+{
+   qnx_screen_context_t osd_ctx = NULL;
+   qnx_screen_display_t target = p->screen_display;
+   int disp_w = (p->disp_w > 0U) ? (int)p->disp_w : 1024;
+   int disp_h = (p->disp_h > 0U) ? (int)p->disp_h : 480;
+   int osd_w = (int)o->osd_width;
+   int osd_h = (int)o->osd_height;
+
+   if (!p->screen_post_win || !p->screen_get_buf_pv || !p->screen_get_buf_iv ||
+       !p->screen_create_win || !p->screen_destroy_win || !p->screen_flush_ctx ||
+       !p->screen_set_cv || !p->screen_set_pv || !p->screen_set_iv ||
+       !p->screen_get_iv || !p->screen_get_pv ||
+       !p->screen_create_buffers || !p->screen_destroy_buffers) {
+      fprintf(stderr, "qnx_swap_bench: libscreen.so.1 OSD symbols missing\n");
+      return false;
+   }
+   if (!target) {
+      fprintf(stderr, "qnx_swap_bench: OSD requires a valid Screen display\n");
+      return false;
+   }
+
+   if (o->window_mode == WIN_MODE_MDP4_DM) {
+      if (p->screen_create_ctx(&p->osd_ctx, QNX_SCREEN_WINDOW_MANAGER_CONTEXT) != 0 ||
+          !p->osd_ctx) {
+         fprintf(stderr, "qnx_swap_bench: OSD screen_create_context(WM) failed errno=%d\n",
+                 errno);
+         return false;
+      }
+      osd_ctx = p->osd_ctx;
+   } else {
+      p->osd_ctx = NULL;
+      osd_ctx = p->screen_ctx;
+   }
+
+   if (p->screen_create_win(&p->osd_win, osd_ctx) != 0 || !p->osd_win) {
+      fprintf(stderr, "qnx_swap_bench: OSD screen_create_window failed errno=%d\n",
+              errno);
+      return false;
+   }
+
+   if (p->screen_set_pv(p->osd_win, QNX_SCREEN_PROPERTY_DISPLAY,
+                        (void **)&target) != 0) {
+      fprintf(stderr, "qnx_swap_bench: OSD set DISPLAY failed errno=%d\n", errno);
+      return false;
+   }
+
+   {
+      const char *id_str = "swapbench-osd";
+      if (p->screen_set_cv(p->osd_win, QNX_SCREEN_PROPERTY_ID_STRING,
+                           (int)strlen(id_str), id_str) != 0) {
+         fprintf(stderr, "qnx_swap_bench: OSD set ID_STRING failed errno=%d\n",
+                 errno);
+         return false;
+      }
+   }
+
+   {
+      int pipe_id = o->osd_pipeline;
+      if (p->screen_set_iv(p->osd_win, QNX_SCREEN_PROPERTY_PIPELINE, &pipe_id) != 0) {
+         fprintf(stderr, "qnx_swap_bench: OSD set PIPELINE=%d failed errno=%d\n",
+                 pipe_id, errno);
+         return false;
+      }
+   }
+
+   if (osd_w < 32) osd_w = 32;
+   if (osd_h < 32) osd_h = 32;
+   if (osd_w > disp_w) osd_w = disp_w;
+   if (osd_h > disp_h) osd_h = disp_h;
+   int osd_x = disp_w - osd_w - 16;
+   if (osd_x < 0) osd_x = 0;
+   int osd_y = 16;
+   if (osd_y + osd_h > disp_h) {
+      osd_y = disp_h - osd_h;
+      if (osd_y < 0) osd_y = 0;
+   }
+
+   {
+      int zorder = (o->osd_zorder >= 0) ? o->osd_zorder
+            : ((o->window_mode == WIN_MODE_MDP4_DM) ? 1 : (o->zorder + 1));
+      int usage = QNX_SCREEN_USAGE_WRITE | QNX_SCREEN_USAGE_OVERLAY;
+      int fmt = QNX_SCREEN_FORMAT_RGBA8888;
+      int alpha_mode = 0;
+      int global_alpha = 255;
+      int transp = QNX_SCREEN_TRANSPARENCY_SOURCE_OVER;
+      int swap_int = 0;
+      int visible = 1;
+      int buf_sz[2] = { osd_w, osd_h };
+      int src_sz[2] = { osd_w, osd_h };
+      int dst_sz[2] = { osd_w, osd_h };
+      int dst_pos[2] = { osd_x, osd_y };
+
+      if (p->screen_set_iv(p->osd_win, QNX_SCREEN_PROPERTY_ZORDER, &zorder) != 0)
+         fprintf(stderr, "qnx_swap_bench: OSD set ZORDER=%d failed errno=%d\n",
+                 zorder, errno);
+      if (p->screen_set_iv(p->osd_win, QNX_SCREEN_PROPERTY_USAGE, &usage) != 0) {
+         fprintf(stderr, "qnx_swap_bench: OSD set USAGE=0x%x failed errno=%d\n",
+                 (unsigned)usage, errno);
+         return false;
+      }
+      if (p->screen_set_iv(p->osd_win, QNX_SCREEN_PROPERTY_FORMAT, &fmt) != 0) {
+         fprintf(stderr, "qnx_swap_bench: OSD set FORMAT=%d failed errno=%d\n",
+                 fmt, errno);
+         return false;
+      }
+      (void)p->screen_set_iv(p->osd_win, QNX_SCREEN_PROPERTY_ALPHA_MODE, &alpha_mode);
+      (void)p->screen_set_iv(p->osd_win, QNX_SCREEN_PROPERTY_GLOBAL_ALPHA, &global_alpha);
+      (void)p->screen_set_iv(p->osd_win, QNX_SCREEN_PROPERTY_TRANSPARENCY, &transp);
+      (void)p->screen_set_iv(p->osd_win, QNX_SCREEN_PROPERTY_SWAP_INTERVAL, &swap_int);
+      (void)p->screen_set_iv(p->osd_win, QNX_SCREEN_PROPERTY_VISIBLE, &visible);
+      if (p->screen_set_iv(p->osd_win, QNX_SCREEN_PROPERTY_BUFFER_SIZE, buf_sz) != 0) {
+         fprintf(stderr, "qnx_swap_bench: OSD set BUFFER_SIZE failed errno=%d\n",
+                 errno);
+         return false;
+      }
+      (void)p->screen_set_iv(p->osd_win, QNX_SCREEN_PROPERTY_SOURCE_SIZE, src_sz);
+      (void)p->screen_set_iv(p->osd_win, QNX_SCREEN_PROPERTY_SIZE, dst_sz);
+      (void)p->screen_set_iv(p->osd_win, QNX_SCREEN_PROPERTY_POSITION, dst_pos);
+   }
+
+   if (p->screen_create_buffers(p->osd_win, o->buffers) != 0) {
+      fprintf(stderr, "qnx_swap_bench: OSD screen_create_window_buffers(%d) failed errno=%d\n",
+              o->buffers, errno);
+      return false;
+   }
+   (void)p->screen_flush_ctx(osd_ctx, 0);
+
+   p->osd_w = (unsigned)osd_w;
+   p->osd_h = (unsigned)osd_h;
+   p->osd_buf_count = (unsigned)o->buffers;
+   p->osd_cur_buf = 0;
+
+   memset(p->osd_bufs, 0, sizeof(p->osd_bufs));
+   if (p->screen_get_pv(p->osd_win, QNX_SCREEN_PROPERTY_RENDER_BUFFERS,
+                        (void **)p->osd_bufs) != 0) {
+      fprintf(stderr, "qnx_swap_bench: OSD get RENDER_BUFFERS failed errno=%d\n",
+              errno);
+      return false;
+   }
+
+   for (int bi = 0; bi < o->buffers; bi++) {
+      if (!p->osd_bufs[bi]) {
+         fprintf(stderr, "qnx_swap_bench: OSD buffer[%d] is NULL\n", bi);
+         return false;
+      }
+      if (p->screen_get_buf_pv(p->osd_bufs[bi], QNX_SCREEN_PROPERTY_POINTER,
+                               &p->osd_ptrs[bi]) != 0 || !p->osd_ptrs[bi]) {
+         fprintf(stderr, "qnx_swap_bench: OSD buffer[%d] POINTER failed errno=%d\n",
+                 bi, errno);
+         return false;
+      }
+      if (p->screen_get_buf_iv(p->osd_bufs[bi], QNX_SCREEN_PROPERTY_STRIDE,
+                               &p->osd_strides[bi]) != 0 ||
+          p->osd_strides[bi] < osd_w * 4) {
+         fprintf(stderr, "qnx_swap_bench: OSD buffer[%d] STRIDE=%d invalid errno=%d\n",
+                 bi, p->osd_strides[bi], errno);
+         return false;
+      }
+   }
+
+   {
+      int rb_pipe = -1, rb_usage = 0, rb_fmt = 0, rb_transp = 0, rb_z = -1;
+      int rb_sz[2] = { 0, 0 }, rb_pos[2] = { 0, 0 };
+
+      (void)p->screen_get_iv(p->osd_win, QNX_SCREEN_PROPERTY_PIPELINE, &rb_pipe);
+      (void)p->screen_get_iv(p->osd_win, QNX_SCREEN_PROPERTY_USAGE, &rb_usage);
+      (void)p->screen_get_iv(p->osd_win, QNX_SCREEN_PROPERTY_FORMAT, &rb_fmt);
+      (void)p->screen_get_iv(p->osd_win, QNX_SCREEN_PROPERTY_TRANSPARENCY, &rb_transp);
+      (void)p->screen_get_iv(p->osd_win, QNX_SCREEN_PROPERTY_ZORDER, &rb_z);
+      (void)p->screen_get_iv(p->osd_win, QNX_SCREEN_PROPERTY_SIZE, rb_sz);
+      (void)p->screen_get_iv(p->osd_win, QNX_SCREEN_PROPERTY_POSITION, rb_pos);
+      p->osd_assigned_pipeline = rb_pipe;
+
+      fprintf(stderr,
+              "qnx_swap_bench: osd_plane pipe=%d usage=0x%x fmt=%d transp=%d "
+              "zorder=%d size=%dx%d pos=(%d,%d) bufs=%u stride=%d hz=%.2f\n",
+              rb_pipe, (unsigned)rb_usage, rb_fmt, rb_transp, rb_z,
+              rb_sz[0], rb_sz[1], rb_pos[0], rb_pos[1],
+              p->osd_buf_count, p->osd_strides[0], o->osd_hz);
+   }
+
+   p->osd_active = true;
+   return true;
 }
 
 static bool platform_init(struct platform *p, const struct options *o)
@@ -602,14 +1214,8 @@ static bool platform_init(struct platform *p, const struct options *o)
       EGL_CONTEXT_CLIENT_VERSION, 2,
       EGL_NONE
    };
-   display_init_fn display_init;
-   display_create_window_fn create_window;
-   display_create_window_nbuffers_fn create_window_nbuffers;
-   display_get_resolution_fn get_resolution;
    EGLint major = 0, minor = 0, count = 0;
    EGLint cfg_id = 0, r = 0, g = 0, b = 0, a = 0;
-   int res_w = 0, res_h = 0;
-   int dcw_ret = 0;
    EGLint surf_w = 0, surf_h = 0;
 
    memset(p, 0, sizeof(*p));
@@ -617,6 +1223,8 @@ static bool platform_init(struct platform *p, const struct options *o)
    p->egl_context = EGL_NO_CONTEXT;
    p->egl_surface = EGL_NO_SURFACE;
    p->actual_buffers = -1;
+   p->assigned_pipeline = -1;
+   p->osd_assigned_pipeline = -1;
 
    if (!getenv("GRAPHICS_ROOT"))
       setenv("GRAPHICS_ROOT", "/proc/boot/", 0);
@@ -630,7 +1238,7 @@ static bool platform_init(struct platform *p, const struct options *o)
       return false;
    }
 
-   /* Strict qnx_ctx.c order: bring EGL display/config up BEFORE display_init(0,0). */
+   /* Strict qnx_ctx.c order: bring EGL display/config up BEFORE window init. */
    p->egl_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
    if (p->egl_display == EGL_NO_DISPLAY ||
        !eglInitialize(p->egl_display, &major, &minor)) {
@@ -656,61 +1264,73 @@ static bool platform_init(struct platform *p, const struct options *o)
    fprintf(stderr, "qnx_swap_bench: EGL %d.%d config=%d rgba=%d/%d/%d/%d\n",
            (int)major, (int)minor, (int)cfg_id, (int)r, (int)g, (int)b, (int)a);
 
-   p->display_lib = dlopen_first(display_paths);
-   if (!p->display_lib) {
-      fprintf(stderr, "qnx_swap_bench: dlopen(libdisplayinit.so) failed: %s\n",
-              dlerror());
-      goto fail;
-   }
-   display_init = (display_init_fn)dlsym(p->display_lib, "display_init");
-   create_window = (display_create_window_fn)dlsym(p->display_lib,
-         "display_create_window");
-   create_window_nbuffers = (display_create_window_nbuffers_fn)dlsym(
-         p->display_lib, "display_create_window_nbuffers");
-   get_resolution = (display_get_resolution_fn)dlsym(p->display_lib,
-         "display_get_resolution");
-   if (!display_init || (!create_window && !create_window_nbuffers)) {
-      fprintf(stderr, "qnx_swap_bench: libdisplayinit symbols missing\n");
-      goto fail;
-   }
+   if (o->window_mode == WIN_MODE_DISPLAYINIT) {
+      display_init_fn display_init;
+      display_create_window_fn create_window;
+      display_create_window_nbuffers_fn create_window_nbuffers;
+      display_get_resolution_fn get_resolution;
+      int res_w = 0, res_h = 0;
+      int dcw_ret = 0;
 
-   display_init(0, 0);
-   if (get_resolution && get_resolution(&res_w, &res_h) == 0 &&
-       res_w > 0 && res_h > 0)
-      fprintf(stderr, "qnx_swap_bench: native display resolution=%dx%d\n",
-              res_w, res_h);
-
-   if (create_window_nbuffers)
-      dcw_ret = create_window_nbuffers(p->egl_display, p->egl_config,
-            (int)o->width, (int)o->height, o->displayable, o->buffers,
-            &p->native_window, &p->kd_window);
-   else
-      dcw_ret = create_window(p->egl_display, p->egl_config,
-            (int)o->width, (int)o->height, o->displayable,
-            &p->native_window, &p->kd_window);
-
-   fprintf(stderr, "qnx_swap_bench: display_create_window%s req=%ux%u "
-           "disp=%d buf=%d ret=%d win=%p kd=%d\n",
-           create_window_nbuffers ? "_nbuffers" : "",
-           o->width, o->height, o->displayable, o->buffers, dcw_ret,
-           (void *)p->native_window, p->kd_window);
-   if (p->native_window == 0) {
-      fprintf(stderr, "qnx_swap_bench: native_window is NULL\n");
-      goto fail;
-   }
-
-   /* Route display 0 -> context BEFORE eglCreateContext / eglCreateWindowSurface. */
-   if (o->route) {
-      if (!qnx_route_context(p, o)) {
-         fprintf(stderr, "qnx_swap_bench: context routing failed\n");
+      p->display_lib = dlopen_first(display_paths);
+      if (!p->display_lib) {
+         fprintf(stderr, "qnx_swap_bench: dlopen(libdisplayinit.so) failed: %s\n",
+                 dlerror());
          goto fail;
       }
-   }
+      display_init = (display_init_fn)dlsym(p->display_lib, "display_init");
+      create_window = (display_create_window_fn)dlsym(p->display_lib,
+            "display_create_window");
+      create_window_nbuffers = (display_create_window_nbuffers_fn)dlsym(
+            p->display_lib, "display_create_window_nbuffers");
+      get_resolution = (display_get_resolution_fn)dlsym(p->display_lib,
+            "display_get_resolution");
+      if (!display_init || (!create_window && !create_window_nbuffers)) {
+         fprintf(stderr, "qnx_swap_bench: libdisplayinit symbols missing\n");
+         goto fail;
+      }
 
-   qnx_init_screen_vsync(p);
-   if (!qnx_configure_screen_buffers(p, o->buffers))
-      goto fail;
-   qnx_set_native_swap_interval(p, 0);
+      display_init(0, 0);
+      if (get_resolution && get_resolution(&res_w, &res_h) == 0 &&
+          res_w > 0 && res_h > 0)
+         fprintf(stderr, "qnx_swap_bench: native display resolution=%dx%d\n",
+                 res_w, res_h);
+
+      if (create_window_nbuffers)
+         dcw_ret = create_window_nbuffers(p->egl_display, p->egl_config,
+               (int)o->width, (int)o->height, o->displayable, o->buffers,
+               &p->native_window, &p->kd_window);
+      else
+         dcw_ret = create_window(p->egl_display, p->egl_config,
+               (int)o->width, (int)o->height, o->displayable,
+               &p->native_window, &p->kd_window);
+
+      fprintf(stderr, "qnx_swap_bench: display_create_window%s req=%ux%u "
+              "disp=%d buf=%d ret=%d win=%p kd=%d\n",
+              create_window_nbuffers ? "_nbuffers" : "",
+              o->width, o->height, o->displayable, o->buffers, dcw_ret,
+              (void *)p->native_window, p->kd_window);
+      if (p->native_window == 0) {
+         fprintf(stderr, "qnx_swap_bench: native_window is NULL\n");
+         goto fail;
+      }
+
+      /* Route display 0 -> context BEFORE eglCreateContext / eglCreateWindowSurface. */
+      if (o->route) {
+         if (!qnx_route_context(p, o)) {
+            fprintf(stderr, "qnx_swap_bench: context routing failed\n");
+            goto fail;
+         }
+      }
+
+      qnx_init_screen_vsync(p);
+      if (!qnx_configure_screen_buffers(p, o->buffers))
+         goto fail;
+      qnx_set_native_swap_interval(p, 0);
+   } else {
+      if (!platform_init_mdp4(p, o))
+         goto fail;
+   }
 
    p->egl_context = eglCreateContext(p->egl_display, p->egl_config,
          EGL_NO_CONTEXT, ctx_attribs);
@@ -736,6 +1356,9 @@ static bool platform_init(struct platform *p, const struct options *o)
    eglQuerySurface(p->egl_display, p->egl_surface, EGL_HEIGHT, &surf_h);
    p->width = (surf_w > 0) ? (unsigned)surf_w : o->width;
    p->height = (surf_h > 0) ? (unsigned)surf_h : o->height;
+
+   if (o->osd_plane && !platform_init_osd(p, o))
+      goto fail;
 
    fprintf(stderr, "qnx_swap_bench: surface=%ux%u buffers=%d EGL='%s' GL='%s'\n",
            p->width, p->height, p->actual_buffers,
@@ -1776,6 +2399,124 @@ static bool read_flo_fps(struct flo_fps_sample *s)
    return true;
 }
 
+static void osd_fill_rect(uint8_t *base, int stride, unsigned buf_w, unsigned buf_h,
+                          int rx, int ry, int rw, int rh, uint32_t bgra)
+{
+   if (rw <= 0 || rh <= 0)
+      return;
+   int x0 = (rx < 0) ? 0 : rx;
+   int y0 = (ry < 0) ? 0 : ry;
+   int x1 = rx + rw;
+   int y1 = ry + rh;
+   if (x1 > (int)buf_w) x1 = (int)buf_w;
+   if (y1 > (int)buf_h) y1 = (int)buf_h;
+   for (int py = y0; py < y1; py++) {
+      uint32_t *row = (uint32_t *)(void *)(base + (size_t)py * (size_t)stride);
+      for (int px = x0; px < x1; px++)
+         row[px] = bgra;
+   }
+}
+
+static void osd_draw_text(uint8_t *base, int stride, unsigned buf_w, unsigned buf_h,
+                          int x0, int y0, unsigned scale, const char *str,
+                          uint32_t bgra)
+{
+   int adv = (int)(6U * scale);
+   int pos_x = x0;
+
+   for (const char *chp = str; *chp; chp++) {
+      unsigned char c = (unsigned char)*chp;
+      if (c >= 'a' && c <= 'z')
+         c = (unsigned char)(c - ('a' - 'A'));
+      if (c < 0x20 || c > 0x5F)
+         c = '?';
+      int glyph = (int)(c - 0x20);
+      for (unsigned row = 0; row < 7U; row++) {
+         uint8_t bits = g_font5x7[glyph][row];
+         for (unsigned col = 0; col < 5U; col++) {
+            if (bits & (1U << (4U - col))) {
+               osd_fill_rect(base, stride, buf_w, buf_h,
+                             pos_x + (int)(col * scale),
+                             y0 + (int)(row * scale),
+                             (int)scale, (int)scale, bgra);
+            }
+         }
+      }
+      pos_x += adv;
+      if (pos_x >= (int)buf_w)
+         break;
+   }
+}
+
+static void osd_render_and_post(struct platform *p, const struct options *o,
+                                unsigned long long post_count, double pri_fps,
+                                struct sample_vec *v_osd_draw)
+{
+   if (!p->osd_active || !p->osd_win || p->osd_buf_count == 0U)
+      return;
+
+   uint64_t t0 = now_ns();
+   unsigned idx = p->osd_cur_buf % p->osd_buf_count;
+   uint8_t *base = (uint8_t *)p->osd_ptrs[idx];
+   int stride = p->osd_strides[idx];
+   int w = (int)p->osd_w;
+   int h = (int)p->osd_h;
+
+   /* Write-only background: 2px transparent border, 2px cyan frame, dark fill. */
+   osd_fill_rect(base, stride, p->osd_w, p->osd_h, 0, 0, w, 2, 0x00000000U);
+   osd_fill_rect(base, stride, p->osd_w, p->osd_h, 0, h - 2, w, 2, 0x00000000U);
+   osd_fill_rect(base, stride, p->osd_w, p->osd_h, 0, 2, 2, h - 4, 0x00000000U);
+   osd_fill_rect(base, stride, p->osd_w, p->osd_h, w - 2, 2, 2, h - 4, 0x00000000U);
+
+   osd_fill_rect(base, stride, p->osd_w, p->osd_h, 2, 2, w - 4, 2, 0xff00d8ffU);
+   osd_fill_rect(base, stride, p->osd_w, p->osd_h, 2, h - 4, w - 4, 2, 0xff00d8ffU);
+   osd_fill_rect(base, stride, p->osd_w, p->osd_h, 2, 4, 2, h - 8, 0xff00d8ffU);
+   osd_fill_rect(base, stride, p->osd_w, p->osd_h, w - 4, 4, 2, h - 8, 0xff00d8ffU);
+
+   osd_fill_rect(base, stride, p->osd_w, p->osd_h, 4, 4, w - 8, h - 8, 0xd0101824U);
+
+   /* Sweeping activity indicator bar to visualize OSD update cadence. */
+   if (w >= 140 && h >= 24) {
+      int track_w = (w >= 280) ? 72 : 40;
+      int track_x = w - track_w - 8;
+      int track_y = h - 14;
+      int marker_w = 10;
+      int span = track_w - marker_w;
+      int marker_x = track_x + ((span > 0) ? (int)((post_count * 6ULL) % (unsigned long long)span) : 0);
+      uint32_t marker_col = (post_count & 1ULL) ? 0xff38ff70U : 0xff00e5ffU;
+
+      osd_fill_rect(base, stride, p->osd_w, p->osd_h,
+                    track_x, track_y, track_w, 6, 0xff223344U);
+      osd_fill_rect(base, stride, p->osd_w, p->osd_h,
+                    marker_x, track_y, marker_w, 6, marker_col);
+   }
+
+   {
+      unsigned scale = (p->osd_w >= 260U && p->osd_h >= 44U) ? 2U : 1U;
+      char line1[48], line2[48];
+      snprintf(line1, sizeof(line1), "OSD HZ:%4.1f #%05llu",
+               o->osd_hz, post_count % 100000ULL);
+      snprintf(line2, sizeof(line2), "PRI FPS:%5.1f", pri_fps);
+      osd_draw_text(base, stride, p->osd_w, p->osd_h, 8, 7, scale, line1,
+                    0xffffffffU);
+      osd_draw_text(base, stride, p->osd_w, p->osd_h, 8,
+                    7 + (int)(7U * scale) + 4, scale, line2, 0xff38ff70U);
+   }
+
+   {
+      int post_rc = p->screen_post_win(p->osd_win, p->osd_bufs[idx], 0, NULL, 0);
+      if (post_rc != 0) {
+         fprintf(stderr, "qnx_swap_bench: osd screen_post_window failed rc=%d errno=%d\n",
+                 post_rc, errno);
+      }
+   }
+   p->osd_cur_buf = (idx + 1U) % p->osd_buf_count;
+
+   uint64_t t1 = now_ns();
+   if (v_osd_draw)
+      sample_push(v_osd_draw, (double)(t1 - t0) * 1e-6);
+}
+
 static void configure_mode(struct platform *p, const struct mode_spec *m)
 {
    /* Serialize interval changes safely after draining GPU/swap activity. */
@@ -1808,6 +2549,7 @@ static bool run_mode(struct platform *p, struct renderer *r,
    (void)read_flo_fps(&flo_start);
 
    struct sample_vec v_draw = {0}, v_swap = {0}, v_vsync = {0}, v_total = {0};
+   struct sample_vec v_osd_draw = {0};
    uint64_t ts_ring[32] = {0};
    size_t ts_count = 0;
 
@@ -1818,10 +2560,25 @@ static bool run_mode(struct platform *p, struct renderer *r,
    double hb_draw_sum_ms = 0.0;
    double hb_swap_sum_ms = 0.0;
    uint64_t next_pace_ns = (m->pace_ns > 0) ? (monotonic_ns() + m->pace_ns) : 0;
+   uint64_t osd_period_ns = 0;
+   uint64_t next_osd_ns = 0;
+   unsigned long long osd_post_count = 0;
    uint64_t frame = 0;
    unsigned vsync_timeouts = 0;
    double last_swap_ms = 0.0;
    double rolling_fps = 0.0;
+
+   if (p->osd_active) {
+      if (o->osd_hz > 0.0) {
+         osd_period_ns = (uint64_t)(1e9 / o->osd_hz);
+         if (osd_period_ns == 0)
+            osd_period_ns = 1;
+      }
+      osd_render_and_post(p, o, osd_post_count, rolling_fps, &v_osd_draw);
+      osd_post_count++;
+      if (osd_period_ns > 0)
+         next_osd_ns = mode_start_ns + osd_period_ns;
+   }
 
    while (!g_stop) {
       uint64_t f_start_ns = now_ns();
@@ -1919,6 +2676,17 @@ static bool run_mode(struct platform *p, struct renderer *r,
          }
       }
 
+      if (p->osd_active && osd_period_ns > 0) {
+         uint64_t osd_now = now_ns();
+         if (osd_now >= next_osd_ns) {
+            osd_render_and_post(p, o, osd_post_count, rolling_fps, &v_osd_draw);
+            osd_post_count++;
+            next_osd_ns += osd_period_ns;
+            if (osd_now > next_osd_ns + osd_period_ns * 4U)
+               next_osd_ns = osd_now + osd_period_ns;
+         }
+      }
+
       frame++;
    }
 
@@ -1951,6 +2719,14 @@ static bool run_mode(struct platform *p, struct renderer *r,
           s_vsync.avg, s_vsync.p50, s_vsync.p95, s_vsync.p99, s_vsync.max);
    printf("  total_ms: avg=%6.3f p50=%6.3f p95=%6.3f p99=%6.3f max=%6.3f\n",
           s_total.avg, s_total.p50, s_total.p95, s_total.p99, s_total.max);
+   if (p->osd_active) {
+      struct stats s_osd = compute_stats(&v_osd_draw);
+      double actual_hz = (elapsed_s > 0.0)
+            ? ((double)osd_post_count / elapsed_s) : 0.0;
+      printf("  osd_plane: posts=%llu target_hz=%.2f actual_hz=%.2f cpu_post_ms avg=%6.3f p95=%6.3f max=%6.3f\n",
+             osd_post_count, o->osd_hz, actual_hz,
+             s_osd.avg, s_osd.p95, s_osd.max);
+   }
    if (flo_start.valid && flo_end.valid) {
       if (flo_start.is_structured && flo_end.is_structured) {
          unsigned long long d_frames = (flo_end.frames >= flo_start.frames)
@@ -1982,6 +2758,7 @@ static bool run_mode(struct platform *p, struct renderer *r,
    sample_free(&v_swap);
    sample_free(&v_vsync);
    sample_free(&v_total);
+   sample_free(&v_osd_draw);
    return true;
 }
 
@@ -2003,11 +2780,26 @@ static void print_usage(const char *argv0)
           "                        low-20        eglSwapInterval(0) + 20.0 Hz clock_nanosleep\n"
           "                        stress        D24S8 FBO + rotating tex/VBO SMMU stress\n"
           "                        sweep         run all 8 pacing modes back-to-back\n"
+          "  --window-mode <m>   Window backend (default: displayinit):\n"
+          "                        displayinit   libdisplayinit.so (legacy HMI path)\n"
+          "                        mdp4-dm       Screen APP ctx + class=media/displayable\n"
+          "                        mdp4-direct   Screen WM ctx + direct pipeline/zorder\n"
+          "  --pipeline <N>      MDP4 pipeline ID > 0 (default: auto; mdp4-* only)\n"
+          "  --zorder <N>        Window zorder in mdp4-direct (default: 10)\n"
+          "  --screen-usage <U>  Window usage flags hex/int (default: 0x0420)\n"
+          "  --dst-width <W>     MDP4 scaled destination width (default: match --width)\n"
+          "  --dst-height <H>    MDP4 scaled destination height (default: match --height)\n"
+          "  --osd-plane         Enable 2nd transparent RGBA8888 overlay plane (mdp4-* only)\n"
+          "  --osd-hz <rate>     OSD plane CPU update/post rate in Hz (default: 4.0; 0=static)\n"
+          "  --osd-pipeline <N>  OSD plane MDP4 pipeline ID > 0 (default: 7 = VIG2)\n"
+          "  --osd-width <W>     OSD plane width in pixels (default: 320)\n"
+          "  --osd-height <H>    OSD plane height in pixels (default: 48)\n"
+          "  --osd-zorder <N>    OSD plane zorder (default: auto; 1 in mdp4-dm, zorder+1 in direct)\n"
           "  --seconds <N>       Duration per mode in seconds (default: 8)\n"
           "  --buffers <2|3>     Screen render buffer count (default: 3; 4 disallowed)\n"
           "  --width <W>         Window width in pixels (default: 1024)\n"
           "  --height <H>        Window height in pixels (default: 480)\n"
-          "  --displayable <ID>  libdisplayinit displayable ID (default: 43)\n"
+          "  --displayable <ID>  Displayable ID (default: 43)\n"
           "  --context <ID>      dmdt display-manager context ID (default: 90)\n"
           "  --no-route          Skip dmdt context routing (when outside HMI)\n"
           "  --gpu-passes <N>    Fragment passes per frame (default: 1; 12 in stress)\n"
@@ -2037,18 +2829,41 @@ static bool parse_mode(const char *arg, struct options *o)
    return false;
 }
 
+static bool parse_window_mode(const char *arg, enum window_mode_id *out)
+{
+   if (strcmp(arg, "displayinit") == 0) {
+      *out = WIN_MODE_DISPLAYINIT;
+      return true;
+   }
+   if (strcmp(arg, "mdp4-dm") == 0) {
+      *out = WIN_MODE_MDP4_DM;
+      return true;
+   }
+   if (strcmp(arg, "mdp4-direct") == 0) {
+      *out = WIN_MODE_MDP4_DIRECT;
+      return true;
+   }
+   return false;
+}
+
 static int parse_args(int argc, char **argv, struct options *o)
 {
    o->mode_arg = "screen-vsync";
    o->sweep = false;
    o->single_mode = MODE_SCREEN_VSYNC;
+   o->window_mode = WIN_MODE_DISPLAYINIT;
    o->seconds = 8.0;
    o->buffers = 3;
    o->width = 1024;
    o->height = 480;
+   o->dst_width = 0;
+   o->dst_height = 0;
    o->displayable = 43;
    o->context = 90;
    o->display = 0;
+   o->pipeline = -1;
+   o->zorder = 10;
+   o->screen_usage = QNX_SCREEN_USAGE_OPENGL_ES2 | QNX_SCREEN_USAGE_OVERLAY;
    o->route = true;
    o->time_based = false;
    o->force_vsync = false;
@@ -2057,6 +2872,12 @@ static int parse_args(int argc, char **argv, struct options *o)
    o->stress_mb = 32;
    o->stress_churn_every = 15;
    o->csv_path = NULL;
+   o->osd_plane = false;
+   o->osd_hz = 4.0;
+   o->osd_pipeline = 7;
+   o->osd_width = 320;
+   o->osd_height = 48;
+   o->osd_zorder = -1;
 
    for (int i = 1; i < argc; i++) {
       const char *a = argv[i];
@@ -2069,6 +2890,94 @@ static int parse_args(int argc, char **argv, struct options *o)
             fprintf(stderr, "qnx_swap_bench: unknown mode '%s'\n", o->mode_arg);
             return -1;
          }
+      } else if (strcmp(a, "--window-mode") == 0 && i + 1 < argc) {
+         const char *wm = argv[++i];
+         if (!parse_window_mode(wm, &o->window_mode)) {
+            fprintf(stderr, "qnx_swap_bench: unknown window-mode '%s'\n", wm);
+            return -1;
+         }
+      } else if (strcmp(a, "--pipeline") == 0 && i + 1 < argc) {
+         char *end = NULL;
+         long v = strtol(argv[++i], &end, 10);
+         if (end == argv[i] || *end != '\0' || v <= 0 || v > 64) {
+            fprintf(stderr, "qnx_swap_bench: --pipeline must be > 0\n");
+            return -1;
+         }
+         o->pipeline = (int)v;
+      } else if (strcmp(a, "--zorder") == 0 && i + 1 < argc) {
+         char *end = NULL;
+         long v = strtol(argv[++i], &end, 10);
+         if (end == argv[i] || *end != '\0' || v < -128 || v > 128) {
+            fprintf(stderr, "qnx_swap_bench: invalid --zorder value\n");
+            return -1;
+         }
+         o->zorder = (int)v;
+      } else if (strcmp(a, "--screen-usage") == 0 && i + 1 < argc) {
+         char *end = NULL;
+         long v = strtol(argv[++i], &end, 0);
+         if (end == argv[i] || *end != '\0' || v <= 0 || v > 0x7fffffffL) {
+            fprintf(stderr, "qnx_swap_bench: invalid --screen-usage value\n");
+            return -1;
+         }
+         o->screen_usage = (int)v;
+      } else if (strcmp(a, "--dst-width") == 0 && i + 1 < argc) {
+         char *end = NULL;
+         long v = strtol(argv[++i], &end, 10);
+         if (end == argv[i] || *end != '\0' || v < 32 || v > 4096) {
+            fprintf(stderr, "qnx_swap_bench: invalid --dst-width\n");
+            return -1;
+         }
+         o->dst_width = (unsigned)v;
+      } else if (strcmp(a, "--dst-height") == 0 && i + 1 < argc) {
+         char *end = NULL;
+         long v = strtol(argv[++i], &end, 10);
+         if (end == argv[i] || *end != '\0' || v < 32 || v > 4096) {
+            fprintf(stderr, "qnx_swap_bench: invalid --dst-height\n");
+            return -1;
+         }
+         o->dst_height = (unsigned)v;
+      } else if (strcmp(a, "--osd-plane") == 0) {
+         o->osd_plane = true;
+      } else if (strcmp(a, "--osd-hz") == 0 && i + 1 < argc) {
+         char *end = NULL;
+         double v = strtod(argv[++i], &end);
+         if (end == argv[i] || *end != '\0' || !isfinite(v) || v < 0.0) {
+            fprintf(stderr, "qnx_swap_bench: --osd-hz must be >= 0\n");
+            return -1;
+         }
+         o->osd_hz = v;
+      } else if (strcmp(a, "--osd-pipeline") == 0 && i + 1 < argc) {
+         char *end = NULL;
+         long v = strtol(argv[++i], &end, 10);
+         if (end == argv[i] || *end != '\0' || v <= 0 || v > 64) {
+            fprintf(stderr, "qnx_swap_bench: --osd-pipeline must be > 0\n");
+            return -1;
+         }
+         o->osd_pipeline = (int)v;
+      } else if (strcmp(a, "--osd-width") == 0 && i + 1 < argc) {
+         char *end = NULL;
+         long v = strtol(argv[++i], &end, 10);
+         if (end == argv[i] || *end != '\0' || v < 32 || v > 4096) {
+            fprintf(stderr, "qnx_swap_bench: --osd-width must be 32..4096\n");
+            return -1;
+         }
+         o->osd_width = (unsigned)v;
+      } else if (strcmp(a, "--osd-height") == 0 && i + 1 < argc) {
+         char *end = NULL;
+         long v = strtol(argv[++i], &end, 10);
+         if (end == argv[i] || *end != '\0' || v < 32 || v > 4096) {
+            fprintf(stderr, "qnx_swap_bench: --osd-height must be 32..4096\n");
+            return -1;
+         }
+         o->osd_height = (unsigned)v;
+      } else if (strcmp(a, "--osd-zorder") == 0 && i + 1 < argc) {
+         char *end = NULL;
+         long v = strtol(argv[++i], &end, 10);
+         if (end == argv[i] || *end != '\0' || v < 0 || v > 128) {
+            fprintf(stderr, "qnx_swap_bench: --osd-zorder must be 0..128\n");
+            return -1;
+         }
+         o->osd_zorder = (int)v;
       } else if (strcmp(a, "--seconds") == 0 && i + 1 < argc) {
          o->seconds = strtod(argv[++i], NULL);
          if (!isfinite(o->seconds) || o->seconds <= 0.0) {
@@ -2140,6 +3049,16 @@ static int parse_args(int argc, char **argv, struct options *o)
          fprintf(stderr, "qnx_swap_bench: unknown or incomplete option '%s'\n", a);
          return -1;
       }
+   }
+
+   if (o->osd_plane && o->window_mode == WIN_MODE_DISPLAYINIT) {
+      fprintf(stderr, "qnx_swap_bench: --osd-plane requires --window-mode mdp4-dm or mdp4-direct\n");
+      return -1;
+   }
+   if (o->osd_plane && o->pipeline > 0 && o->pipeline == o->osd_pipeline) {
+      fprintf(stderr, "qnx_swap_bench: --pipeline (%d) cannot equal --osd-pipeline (%d)\n",
+              o->pipeline, o->osd_pipeline);
+      return -1;
    }
    return 0;
 }
